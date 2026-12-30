@@ -18,8 +18,10 @@ Every prompt sent so far while building the low-poly racing game ([index.html](i
 | 12 | Log every delta in prompts.md | `adf533a` |
 | 13 | Remove lap/time/last/best HUD and bottom-left control tips | `9eaf780` |
 | 14 | Camera only half as far back at full speed | `68a4db7` |
-| 15 | Real mountains (not cones), same-style sky, memory-light | _not committed yet_ |
-| 16 | Mountains too many: back to sparse peaks; clouds stay | _not committed yet_ |
+| 15 | Real mountains (not cones), same-style sky, memory-light | `f07b0f5` |
+| 16 | Mountains too many: back to sparse peaks; clouds stay | `f07b0f5` |
+| 17 | Linear start-to-finish road, no flags, slow-mo + green WINNER on finish | _not committed yet_ |
+| 18 | Road keeps bending past the finish (no hard stop); tidy memory/GC | _not committed yet_ |
 
 ---
 
@@ -170,7 +172,7 @@ when i reach full speed, the camera is very very far away back, i only want it t
 
 ## 15. Mountains, sky and clouds
 
-**Commit:** not committed yet.
+**Commit:** `f07b0f5` — "5.76" (shared with #16).
 
 **Delta:** replaced the 18 cone "mountains" with two layered ridged-noise ranges (rock, forest and snow tones, baked haze and valley darkening, rock normal map), each cut into 8 sectors that are frustum-culled. Added a faceted low-poly gradient sky dome that follows the camera, and one instanced mesh of low-poly clouds that drifts slowly. All of it is visual-only (no collision), built once with shared materials and no per-frame allocation. The far plane moved to 2000 and the sun glow sprite to 1600 so both sit inside the sky.
 
@@ -180,10 +182,30 @@ can you ensure the mountains are not just triangles, again, they dont need any c
 
 ## 16. Fewer mountains
 
-**Commit:** not committed yet.
+**Commit:** `f07b0f5` — "5.76" (shared with #15).
 
 **Delta:** #15's continuous mountain ranges walled in the whole map, so they are gone. Back to 18 isolated peaks at the original positions and sizes (650-900 m out, 90-210 m tall), but each is still a jagged peak with ridged slopes, rock/forest/snow colours, baked haze and the rock normal map, instead of a plain cone. They are built from 6 shared shapes (about 200 triangles each) as 18 separately culled meshes. The sky dome and clouds are unchanged. `CONFIG.backdrop.ranges` and `sectors` are replaced by `CONFIG.backdrop.mountains`.
 
 ```text
 there are way too many mountains, its like the eniter map is border by mountain. keep the mountain like before. the clouds are decent
+```
+
+## 17. Linear road, finish with slow-mo WINNER
+
+**Commit:** not committed yet.
+
+**Delta:** the track is no longer a loop. The spline is open (start to finish, about 1.2 km) with no wrap-around in the physics, the road strips, the fence or the AO decals. The checkered start line is gone, and no finish flag was added. Both ends of the road are closed by a wooden cross fence (`CONFIG.track.endCap`) with a forest wall behind it, so the car can't leave and the horizon stays hidden. The cross fences reuse the fence instance mesh and the wall uses the forest chunk streaming, so there is no extra per-frame cost. The car starts a few metres past the start end. Crossing `FINISH_INDEX` (`CONFIG.track.finishRunOut` samples before the road end) ends the race: input is ignored, the car auto-brakes, time eases down to `CONFIG.finish.slowMo` (0.25) and a big green GTA-style "WINNER" (Impact, black outline) fades in. R after the finish restarts at the start.
+
+```text
+I dont want the map to be circuit, keep it linear style with a start and a finish. remove the starting flag and finishing flag since the forests wont have those. when the player finishes, just slow mo and write winner in green like in gta
+```
+
+## 18. Road bends on past the finish; memory and garbage collection
+
+**Commit:** not committed yet.
+
+**Delta:** the finish is now a control point of the route (`CONFIG.track.finishPoint`) and the road carries on past it as an S-bend (5 extra points, about 300 m, `samples` 600 to 800) that swings away from the start and fades into forest and fog, so the finish no longer looks like a dead end. The old end fence and forest wall still close the far end of the road but sit about 300 m behind the bend, out of sight, and the car brakes to a stop long before them. Nothing extra is placed after the bend. Memory and garbage collection: chunk builds now reuse one set of scratch arrays instead of allocating new ones, per-instance position and shape objects are written into reused buffers, the chunk scan reuses its candidate list and no longer allocates `[distance, chunk]` pairs, `readInput()` returns one reused object, and a freed chunk drops its instance buffers so both the GPU and JS sides can be collected. Shared geometries, materials and textures are still created once and never disposed.
+
+```text
+though the finish is present, i can see the forest just ending in the front with an end fence, keep the road a bit bent there and so that player feels there is more of a road in the front and not a hard stop, but the player wont really go ahed since the race has ended. so you dont need to fill any obstacles after the road bend, but make sure it looks like a continous bend. ensure that memory is managed and garbage is collectedto have the best performance
 ```

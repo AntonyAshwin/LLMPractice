@@ -15,6 +15,11 @@
   #speedBar { width: 220px; height: 8px; margin: 8px 0 0 auto; background: rgba(0,0,0,.35); border-radius: 4px; overflow: hidden; }
   #speedFill { height: 100%; width: 0%; background: linear-gradient(90deg, #4ade80, #facc15, #ef4444); }
   #warn { position: absolute; top: 18%; width: 100%; text-align: center; font-size: 34px; font-weight: 700; color: #ffb4a8; letter-spacing: 3px; }
+  /* GTA-style result banner: big green condensed caps, hard black outline, drops in while the game goes slow-mo */
+  #winner { position: absolute; top: 34%; width: 100%; text-align: center; font: 900 clamp(70px, 13vw, 190px)/1 Impact, "Arial Black", "Haettenschweiler", sans-serif;
+            letter-spacing: .07em; color: #5cd65c; opacity: 0; transform: scale(1.35); transition: opacity .7s ease-out, transform 1s cubic-bezier(.16,.84,.3,1);
+            text-shadow: 0 5px 0 #0d4a0d, 4px 4px 0 #000, -3px -3px 0 #000, 3px -3px 0 #000, -3px 3px 0 #000, 0 0 40px rgba(0,0,0,.55); }
+  #winner.show { opacity: 1; transform: scale(1); }
   #toast { position: absolute; top: 90px; width: 100%; text-align: center; font-size: 26px; font-weight: 700; color: #fde68a; opacity: 0; transition: opacity .4s; }
 </style>
 </head>
@@ -26,6 +31,7 @@
   </div>
   <div id="warn"></div>
   <div id="toast"></div>
+  <div id="winner">WINNER</div>
 </div>
 
 <!-- Three.js via CDN (ES module + import map). No external assets are loaded. -->
@@ -48,7 +54,7 @@ import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 /* ==========================================================================
  * ARCHITECTURE (short)
  *  1. CONFIG ........ every tunable number lives here.
- *  2. Track ......... closed Catmull-Rom spline -> N evenly spaced samples
+ *  2. Track ......... open Catmull-Rom spline (start -> finish) -> N evenly spaced samples
  *                     (position + tangent). Used for BOTH the visual meshes
  *                     (road, fence line) and the physics queries, so what
  *                     you see is exactly what you collide with.
@@ -74,7 +80,8 @@ const CONFIG = {
     reverseAccel: 16,        // units/s^2 going backwards
     reverseMaxSpeed: 16,     // units/s max reverse speed
     rollingResistance: 1.3,  // constant decel (units/s^2)
-    halfWidth: 1.15,         // collision radius used against the walls
+    halfWidth: 1.15,         // collision radius used against the fence (sideways)
+    halfLength: 2.3,         // collision half-length used against the end fences
   },
   handling: {
     turnSpeed: 2.15,         // max yaw rate (rad/s) at full lock
@@ -111,14 +118,18 @@ const CONFIG = {
   },
   track: {
     scale: 1.15,             // scales the whole layout
-    samples: 600,            // centreline resolution
+    samples: 800,            // centreline resolution (~2 m per sample)
     halfWidth: 9,            // half road width
     wallOffset: 15,          // lateral position of the wooden fence = the collision boundary
-    // [x, z] control points of the closed loop, driven in this order.
-    // Start/finish line sits at the first point; the grid is just behind it.
+    endCap: 4,               // metres past each end of the road where a cross fence closes it (collision too)
+    finishPoint: 12,         // index into `points` where the finish line is; the road keeps bending on past it (out of sight)
+    // [x, z] control points of the route, driven in this order (an open, point-to-point road).
+    // The road starts at the first point and ends at the last one.
     points: [
       [0,125],[110,125],[185,85],[205,20],[165,-35],[105,-45],[80,-70],[80,-145],
       [50,-178],[-60,-165],[-125,-120],[-165,-50],[-155,30],[-105,90],
+      // run-out after the finish: an S-bend that swings away from the start and fades into the fog/forest
+      [-96,140],[-112,195],[-148,240],[-200,268],[-262,278],
     ],
   },
   // Procedural normal maps (generated at startup, no image files).
@@ -195,6 +206,11 @@ const CONFIG = {
     msaaSamples: 4,       // antialiasing of the final image (0 to disable)
     bloomScale: 0.5,      // bloom pass resolution relative to the main render
     hudHz: 20,            // HUD DOM update rate
+  },
+  // Race end: slow motion + the green WINNER banner, GTA style.
+  finish: {
+    slowMo: 0.25,          // simulation speed after crossing the finish (1 = normal)
+    ease: 3.0,             // how fast the game eases into slow motion (1/s)
   },
   // Visual-only backdrop: low-poly mountain ranges, faceted sky dome, drifting clouds.
   // No collision, no streaming: built ONCE (a handful of meshes, shared materials) and just follows the camera.
@@ -398,14 +414,14 @@ class Track {
   constructor(cfg) {
     this.cfg = cfg;
     const pts = cfg.points.map(([x, z]) => new THREE.Vector3(x * cfg.scale, 0, z * cfg.scale));
-    const curve = new THREE.CatmullRomCurve3(pts, true, 'centripetal');
+    const curve = new THREE.CatmullRomCurve3(pts, false, 'centripetal'); // OPEN: a start and a finish
     const N = (this.N = cfg.samples);
-    const raw = curve.getSpacedPoints(N).slice(0, N); // evenly spaced, last==first dropped
+    const raw = curve.getSpacedPoints(N - 1);          // N evenly spaced points, first = start, last = end
     this.x = new Float32Array(N); this.z = new Float32Array(N);
     this.tx = new Float32Array(N); this.tz = new Float32Array(N);
     for (let i = 0; i < N; i++) { this.x[i] = raw[i].x; this.z[i] = raw[i].z; }
     for (let i = 0; i < N; i++) { // tangent = central difference (smooth, matches visuals)
-      const a = (i - 1 + N) % N, b = (i + 1) % N;
+      const a = Math.max(i - 1, 0), b = Math.min(i + 1, N - 1); // one-sided difference at the two ends
       let dx = this.x[b] - this.x[a], dz = this.z[b] - this.z[a];
       const l = Math.hypot(dx, dz) || 1;
       this.tx[i] = dx / l; this.tz[i] = dz / l;
@@ -413,6 +429,7 @@ class Track {
     this.length = curve.getLength();
     this.roadEdge = cfg.halfWidth + 0.3;           // beyond this = grass/bushes (slow)
     this.maxLat = cfg.wallOffset;                  // the fence: collision boundary
+    this.capAlong = cfg.endCap;                    // cross fences closing both ends of the road
     this.q = { i: 0, lat: 0, rx: 0, rz: 0 };       // reusable query result
   }
 
@@ -422,7 +439,7 @@ class Track {
     let best = -1, bestD = Infinity;
     const test = (i) => { const dx = px - x[i], dz = pz - z[i], d = dx * dx + dz * dz; if (d < bestD) { bestD = d; best = i; } };
     if (hint >= 0) {
-      for (let k = -40; k <= 40; k++) test((hint + k + N) % N);
+      for (let k = -40; k <= 40; k++) { const i = hint + k; if (i >= 0 && i < N) test(i); } // no wrap: the road is open
       if (bestD > 60 * 60) { best = -1; bestD = Infinity; } // lost it (after teleport) -> global
     }
     if (best < 0) for (let i = 0; i < N; i++) test(i);
@@ -444,9 +461,9 @@ class Track {
   strip(A, B, colorAt, material, { include = null, castShadow = false, receiveShadow = true, tile = 5, shadeA = 1, shadeB = 1 } = {}) {
     const N = this.N, spacing = this.length / N, pos = [], col = [], uv = [];
     const shade = [shadeA, shadeB, shadeA, shadeB, shadeB, shadeA]; // baked AO multiplier per vertex
-    for (let i = 0; i < N; i++) {
+    for (let i = 0; i < N - 1; i++) {
       if (include && !include(i)) continue;
-      const j = (i + 1) % N, a0 = A(i), b0 = B(i), a1 = A(j), b1 = B(j), c = colorAt(i);
+      const j = i + 1, a0 = A(i), b0 = B(i), a1 = A(j), b1 = B(j), c = colorAt(i);
       [a0, b0, a1, b0, b1, a1].forEach((p, k) => { pos.push(p.x, p.y, p.z); col.push(c.r * shade[k], c.g * shade[k], c.b * shade[k]); });
       const u = a0.distanceTo(b0) / tile, v0 = (i * spacing) / tile, v1 = ((i + 1) * spacing) / tile;
       uv.push(0, v0, u, v0, 0, v1, u, v0, u, v1, 0, v1); // same vertex order as `pos` above
@@ -468,8 +485,8 @@ class Track {
   aoStrip(latA, alphaA, latB, alphaB, y) {
     const N = this.N, pos = [], col = [];
     const al = [alphaA, alphaB, alphaA, alphaB, alphaB, alphaA];
-    for (let i = 0; i < N; i++) {
-      const j = (i + 1) % N;
+    for (let i = 0; i < N - 1; i++) {
+      const j = i + 1;
       [this.edge(i, latA, y), this.edge(i, latB, y), this.edge(j, latA, y), this.edge(i, latB, y), this.edge(j, latB, y), this.edge(j, latA, y)]
         .forEach((p, k) => { pos.push(p.x, p.y, p.z); col.push(0, 0, 0, al[k]); });
     }
@@ -509,28 +526,7 @@ class Track {
         g.add(this.aoStrip(s * wl, AO.fenceAlpha, s * (wl + AO.fenceWidth), 0, 0.05));
       }
     }
-    g.add(this.buildStartLine());
     return g;
-  }
-
-  /** Checkered start/finish line painted on the road at sample 0. */
-  buildStartLine() {
-    const c = this.cfg, grp = new THREE.Group();
-    const heading = Math.atan2(this.tx[0], this.tz[0]);
-    grp.position.set(this.x[0], 0, this.z[0]);
-    grp.rotation.y = heading; // local +Z = track direction, local +X = car's left
-
-    const cols = 10, rows = 2, w = (c.halfWidth * 2) / cols, d = 1.1;
-    const white = lambert(0xffffff), black = lambert(0x16181d);
-    const planeGeo = new THREE.PlaneGeometry(w, d);
-    for (let ix = 0; ix < cols; ix++) for (let iz = 0; iz < rows; iz++) {
-      const m = new THREE.Mesh(planeGeo, (ix + iz) % 2 ? white : black);
-      m.rotation.x = -Math.PI / 2;
-      m.position.set(-c.halfWidth + w * (ix + 0.5), 0.16, (iz - 0.5) * d);
-      m.receiveShadow = true;
-      grp.add(m);
-    }
-    return grp;
   }
 }
 
@@ -669,23 +665,27 @@ scene.add(buildScenery(track));
 function createChunkField(name, chunks, S) {
   const group = new THREE.Group(); group.name = name;
   let built = 0;
+  const want = [], byDistance = (a, b) => a.d - b.d;
   return {
     group,
     /** Build chunks that came into range, free the ones that left. Call every few frames. */
     update(px, pz, maxBuilds = S.buildsPerFrame) {
-      const want = [];
+      // Scan: free what left range, collect what entered it. `want` is a reused list (no per-call garbage);
+      // chunks remember their distance in `ch.d` instead of allocating [distance, chunk] pairs.
+      want.length = 0;
       for (const ch of chunks) {
         const d = Math.hypot(ch.cx - px, ch.cz - pz) - ch.radius;
         if (ch.mesh) {
-          if (d > S.disposeRadius) { group.remove(ch.mesh); ch.mesh.dispose(); ch.mesh.instanceColor = null; ch.mesh = null; built--; }
-          else ch.mesh.castShadow = d < S.shadowRadius;
-        } else if (!ch.empty && d < S.drawRadius) want.push([d, ch]);
+          if (d > S.disposeRadius) { // free GPU buffers (shared geometry/material stay); drop every reference so the JS side can be collected too
+            group.remove(ch.mesh); ch.mesh.dispose(); ch.mesh.instanceMatrix = ch.mesh.instanceColor = null; ch.mesh = null; built--;
+          } else ch.mesh.castShadow = d < S.shadowRadius;
+        } else if (!ch.empty && d < S.drawRadius) { ch.d = d; want.push(ch); }
       }
-      want.sort((a, b) => a[0] - b[0]);
+      if (want.length > 1) want.sort(byDistance);
       for (let k = 0; k < want.length && k < maxBuilds; k++) {
-        const ch = want[k][1], mesh = ch.build();
+        const ch = want[k], mesh = ch.build();
         if (!mesh) { ch.empty = true; continue; }
-        mesh.castShadow = want[k][0] < S.shadowRadius;
+        mesh.castShadow = ch.d < S.shadowRadius;
         mesh.userData.dynamic = true;   // comes and goes: the bloom pass must not cache it
         ch.mesh = mesh; group.add(mesh); built++;
       }
@@ -715,13 +715,15 @@ function bakeColor(geo, hex, shade = () => 1) {
 }
 
 /**
- * Scatter field: random instances in lateral bands beside the road (forest, bushes).
- * spec: { geometry, material, baseOffset, bands[{from,to,density,scale}], seed, chunkLength, clearance?, shape(s,sq,r1) }
+ * Scatter field: random instances in lateral bands beside the road (forest, bushes), plus optional END CAPS:
+ * patches of the same asset beyond the start and finish of the (open) road so the road never ends in empty space.
+ * spec: { geometry, material, baseOffset, bands[{from,to,density,scale}], seed, chunkLength, clearance?, shape(s,sq,r1),
+ *         caps?{halfWidth, slab, depth, minAlong, density, scale} }
  */
 function createScatterField(name, trackRef, spec, S) {
-  const N = trackRef.N, group0 = createChunkField(name, [], S);
+  const N = trackRef.N;
   const segCount = Math.max(1, Math.round(trackRef.length / spec.chunkLength));
-  const segLen = trackRef.length / segCount, perSeg = N / segCount;
+  const segLen = trackRef.length / segCount, perSeg = (N - 1) / segCount;
 
   // optional spatial hash: "is this spot too close to the road?" (needed where bands could overlap other track parts)
   let tooClose = () => false;
@@ -741,35 +743,65 @@ function createScatterField(name, trackRef, spec, S) {
     };
   }
 
-  const dummy = new THREE.Object3D(), chunks = [];
+  const dummy = new THREE.Object3D();
+  // Scratch space reused by EVERY chunk build (builds never overlap): no big temporary arrays or per-instance
+  // objects are created while driving, so the garbage collector has nothing to pause for.
+  let scratchM = new Float32Array(0), scratchT = new Float32Array(0);
+  const P = [0, 0], SH = { sx: 1, sy: 1, sz: 1, y: 0 };
+  /** Shared instance generator: `pick(rnd, out)` writes x,z into out[0], out[1]; everything is drawn from the seeded RNG so rebuilt chunks are identical. */
+  const generate = (seed, target, scale, pick) => () => {
+    if (scratchM.length < target * 16) { scratchM = new Float32Array(target * 16); scratchT = new Float32Array(target * 3); }
+    const rnd = mulberry32(seed), mats = scratchM, tints = scratchT;
+    let n = 0;
+    for (let t = 0; t < target; t++) {
+      pick(rnd, P); const x = P[0], z = P[1];
+      const s = scale[0] + rnd() * (scale[1] - scale[0]), yaw = rnd() * 6.283, sq = rnd(), l = 0.78 + rnd() * 0.34, r1 = rnd(), r2 = rnd();
+      if (tooClose(x, z)) continue;
+      const sh = spec.shape(s, sq, r1, SH);
+      dummy.position.set(x, sh.y, z); dummy.rotation.set(0, yaw, 0); dummy.scale.set(sh.sx, sh.sy, sh.sz); dummy.updateMatrix();
+      dummy.matrix.toArray(mats, n * 16);
+      tints[n * 3] = l * (0.9 + 0.2 * r1); tints[n * 3 + 1] = l; tints[n * 3 + 2] = l * (0.88 + 0.24 * r2); // subtle per-instance colour variation
+      n++;
+    }
+    return makeInstancedChunk(spec.geometry, spec.material, mats, tints, n);
+  };
+
+  const chunks = [];
+  // --- side chunks along the road ---
   for (let seg = 0; seg < segCount; seg++) for (const side of [-1, 1]) spec.bands.forEach((band, bi) => {
-    const mid = Math.floor((seg + 0.5) * perSeg) % N, lat = side * (spec.baseOffset + (band.from + band.to) / 2);
+    const mid = Math.min(N - 1, Math.floor((seg + 0.5) * perSeg)), lat = side * (spec.baseOffset + (band.from + band.to) / 2);
     chunks.push({
       mesh: null,
       cx: trackRef.x[mid] - trackRef.tz[mid] * lat, cz: trackRef.z[mid] + trackRef.tx[mid] * lat,
       radius: Math.hypot(segLen / 2, (band.to - band.from) / 2) + 6,
-      build() {
-        const rnd = mulberry32(spec.seed + seg * 7919 + (side > 0 ? 1 : 2) * 104729 + bi * 1299709);
-        const target = Math.round(band.density * segLen * (band.to - band.from));
-        const mats = new Float32Array(target * 16), tints = new Float32Array(target * 3);
-        let n = 0;
-        for (let t = 0; t < target; t++) {
-          const i = Math.floor(seg * perSeg + rnd() * perSeg) % N;
+      build: generate(spec.seed + seg * 7919 + (side > 0 ? 1 : 2) * 104729 + bi * 1299709,
+        Math.round(band.density * segLen * (band.to - band.from)), band.scale, (rnd, o) => {
+          const i = Math.min(N - 1, Math.floor(seg * perSeg + rnd() * perSeg));
           const lat2 = side * (spec.baseOffset + band.from + rnd() * (band.to - band.from));
-          const x = trackRef.x[i] - trackRef.tz[i] * lat2, z = trackRef.z[i] + trackRef.tx[i] * lat2;
-          // always consume the same RNG draws so a rebuilt chunk is identical
-          const s = band.scale[0] + rnd() * (band.scale[1] - band.scale[0]), yaw = rnd() * 6.283, sq = rnd(), l = 0.78 + rnd() * 0.34, r1 = rnd(), r2 = rnd();
-          if (tooClose(x, z)) continue;
-          const sh = spec.shape(s, sq, r1);
-          dummy.position.set(x, sh.y, z); dummy.rotation.set(0, yaw, 0); dummy.scale.set(sh.sx, sh.sy, sh.sz); dummy.updateMatrix();
-          dummy.matrix.toArray(mats, n * 16);
-          tints[n * 3] = l * (0.9 + 0.2 * r1); tints[n * 3 + 1] = l; tints[n * 3 + 2] = l * (0.88 + 0.24 * r2); // subtle per-instance colour variation
-          n++;
-        }
-        return makeInstancedChunk(spec.geometry, spec.material, mats, tints, n);
-      },
+          o[0] = trackRef.x[i] - trackRef.tz[i] * lat2; o[1] = trackRef.z[i] + trackRef.tx[i] * lat2;
+        }),
     });
   });
+  // --- end caps: slabs of instances beyond the first and last road sample ---
+  if (spec.caps) {
+    const K = spec.caps;
+    for (const end of [0, N - 1]) {
+      const dir = end === 0 ? -1 : 1, tx = trackRef.tx[end], tz = trackRef.tz[end], ex = trackRef.x[end], ez = trackRef.z[end];
+      const slabs = Math.ceil((2 * K.halfWidth) / K.slab);
+      for (let sl = 0; sl < slabs; sl++) {
+        const u0 = -K.halfWidth + sl * K.slab, u1 = Math.min(K.halfWidth, u0 + K.slab), um = (u0 + u1) / 2, am = K.minAlong + K.depth / 2;
+        chunks.push({
+          mesh: null,
+          cx: ex + dir * tx * am - tz * um, cz: ez + dir * tz * am + tx * um,           // along = outward from the road end, lateral = right normal
+          radius: Math.hypot((u1 - u0) / 2, K.depth / 2) + 6,
+          build: generate(spec.seed + 555557 + end * 17 + sl * 131, Math.round(K.density * (u1 - u0) * K.depth), K.scale, (rnd, o) => {
+            const a = K.minAlong + rnd() * K.depth, u = u0 + rnd() * (u1 - u0);
+            o[0] = ex + dir * tx * a - tz * u; o[1] = ez + dir * tz * a + tx * u;
+          }),
+        });
+      }
+    }
+  }
   return createChunkField(name, chunks, S);
 }
 
@@ -796,7 +828,8 @@ function createForest(trackRef) {
     geometry, material: lambert(0xffffff, { vertexColors: true }),
     baseOffset: wl, bands: F.bands, seed: F.seed, chunkLength: F.chunkLength,
     clearance: wl + F.bands[0].from,
-    shape: (s, sq, r1) => ({ sx: s * (0.85 + sq * 0.35), sy: s * (0.9 + 0.25 * r1), sz: s * (0.85 + sq * 0.35), y: 0 }),
+    caps: { halfWidth: wl + 120, slab: 40, depth: 70, minAlong: 8, density: 0.07, scale: [1.2, 2.0] }, // forest closes both ends of the road
+    shape: (s, sq, r1, o) => { o.sx = o.sz = s * (0.85 + sq * 0.35); o.sy = s * (0.9 + 0.25 * r1); o.y = 0; return o; },
   }, F);
 }
 
@@ -819,7 +852,7 @@ function createBushes(trackRef) {
     geometry, material: surfaceMaterial('foliage', { vertexColors: true }),
     baseOffset: hw, bands: [{ from: 0.6, to: wl - hw - 0.8, density: B.density, scale: B.scale }],
     seed: B.seed, chunkLength: B.chunkLength,
-    shape: (s, sq, r1) => ({ sx: s * (0.95 + 0.35 * sq), sy: s * (0.6 + 0.3 * r1), sz: s * (0.9 + 0.3 * (1 - sq)), y: 0.25 * s }),
+    shape: (s, sq, r1, o) => { o.sx = s * (0.95 + 0.35 * sq); o.sy = s * (0.6 + 0.3 * r1); o.sz = s * (0.9 + 0.3 * (1 - sq)); o.y = 0.25 * s; return o; },
   }, B);
 }
 
@@ -832,10 +865,10 @@ function createBushes(trackRef) {
  * is analytic (nearest centreline sample + lateral distance) - no per-object physics cost.
  */
 function createFence(trackRef) {
-  const Fc = CONFIG.fence, wl = trackRef.cfg.wallOffset, N = trackRef.N;
+  const Fc = CONFIG.fence, wl = trackRef.cfg.wallOffset, N = trackRef.N, cap = trackRef.capAlong;
   if (!Fc.enabled) return createChunkField('fence', [], Fc);
-  const step = Fc.sectionSamples, L0 = (trackRef.length / N) * step;
-  const sections = Math.floor(N / step);
+  const step = Fc.sectionSamples, L0 = (trackRef.length / (N - 1)) * step;
+  const sections = Math.floor((N - 1) / step);
   const foot = (y) => 0.55 + 0.45 * smoothstep(0, 0.5, y); // baked AO: darker where the wood meets the ground
   const post = bakeColor(new THREE.BoxGeometry(0.2, 1.15, 0.2).translate(0, 0.575, 0), 0x6a4a2c, foot);
   const railTop = bakeColor(new THREE.BoxGeometry(0.1, 0.16, L0).translate(0, 0.92, L0 / 2), 0x8c643a, foot);
@@ -843,10 +876,21 @@ function createFence(trackRef) {
   const geometry = mergeGeometries([post, railTop, railLow]); [post, railTop, railLow].forEach((g) => g.dispose());
   const material = surfaceMaterial('wood', { vertexColors: true });
 
+  const dummy = new THREE.Object3D();
+  /** Write one fence section spanning (x0,z0)->(x1,z1) into the matrix/tint arrays. */
+  const section = (mats, tints, o, x0, z0, x1, z1, rnd) => {
+    dummy.position.set(x0, 0, z0); dummy.rotation.set(0, Math.atan2(x1 - x0, z1 - z0), 0);
+    dummy.scale.set(1, 1, Math.hypot(x1 - x0, z1 - z0) / L0); dummy.updateMatrix();
+    dummy.matrix.toArray(mats, o * 16);
+    const w = 0.85 + rnd() * 0.3; // weathering variation per section
+    tints[o * 3] = w; tints[o * 3 + 1] = w * (0.96 + rnd() * 0.08); tints[o * 3 + 2] = w * (0.92 + rnd() * 0.1);
+  };
+
   const chunkSections = Math.max(1, Math.round(sections / Math.max(1, Math.round(trackRef.length / Fc.chunkLength))));
-  const dummy = new THREE.Object3D(), chunks = [];
+  const chunks = [];
+  // --- long fences along both sides of the road ---
   for (let k0 = 0; k0 < sections; k0 += chunkSections) for (const side of [-1, 1]) {
-    const k1 = Math.min(sections, k0 + chunkSections), mid = Math.floor(((k0 + k1) / 2) * step) % N, lat = side * wl;
+    const k1 = Math.min(sections, k0 + chunkSections), mid = Math.min(N - 1, Math.floor(((k0 + k1) / 2) * step)), lat = side * wl;
     chunks.push({
       mesh: null,
       cx: trackRef.x[mid] - trackRef.tz[mid] * lat, cz: trackRef.z[mid] + trackRef.tx[mid] * lat,
@@ -854,14 +898,26 @@ function createFence(trackRef) {
       build() {
         const n = k1 - k0, mats = new Float32Array(n * 16), tints = new Float32Array(n * 3), rnd = mulberry32(k0 * 31 + (side > 0 ? 7 : 13));
         for (let k = k0; k < k1; k++) {
-          const i0 = k * step, i1 = ((k + 1) * step) % N, o = k - k0;
-          const x0 = trackRef.x[i0] - trackRef.tz[i0] * lat, z0 = trackRef.z[i0] + trackRef.tx[i0] * lat;
-          const x1 = trackRef.x[i1] - trackRef.tz[i1] * lat, z1 = trackRef.z[i1] + trackRef.tx[i1] * lat;
-          const len = Math.hypot(x1 - x0, z1 - z0);
-          dummy.position.set(x0, 0, z0); dummy.rotation.set(0, Math.atan2(x1 - x0, z1 - z0), 0); dummy.scale.set(1, 1, len / L0); dummy.updateMatrix();
-          dummy.matrix.toArray(mats, o * 16);
-          const w = 0.85 + rnd() * 0.3; // weathering variation per section
-          tints[o * 3] = w; tints[o * 3 + 1] = w * (0.96 + rnd() * 0.08); tints[o * 3 + 2] = w * (0.92 + rnd() * 0.1);
+          const i0 = k * step, i1 = (k + 1) * step;
+          section(mats, tints, k - k0, trackRef.x[i0] - trackRef.tz[i0] * lat, trackRef.z[i0] + trackRef.tx[i0] * lat,
+            trackRef.x[i1] - trackRef.tz[i1] * lat, trackRef.z[i1] + trackRef.tx[i1] * lat, rnd);
+        }
+        return makeInstancedChunk(geometry, material, mats, tints, n);
+      },
+    });
+  }
+  // --- cross fences closing the road behind the start and past the finish (this is the end-of-road collision) ---
+  for (const end of [0, N - 1]) {
+    const dir = end === 0 ? -1 : 1, tx = trackRef.tx[end], tz = trackRef.tz[end];
+    const px = trackRef.x[end] + dir * tx * cap, pz = trackRef.z[end] + dir * tz * cap;
+    const n = Math.ceil((2 * wl) / L0), dl = (2 * wl) / n;
+    chunks.push({
+      mesh: null, cx: px, cz: pz, radius: wl + 4,
+      build() {
+        const mats = new Float32Array(n * 16), tints = new Float32Array(n * 3), rnd = mulberry32(end * 17 + 5);
+        for (let k = 0; k < n; k++) { // along the right normal (-tz, tx)
+          const a = -wl + k * dl, b = a + dl;
+          section(mats, tints, k, px - tz * a, pz + tx * a, px - tz * b, pz + tx * b, rnd);
         }
         return makeInstancedChunk(geometry, material, mats, tints, n);
       },
@@ -1206,6 +1262,15 @@ const car = {
   idx: 0, lat: 0, onRoad: true, vF: 0, vR: 0,
 };
 
+// Race state: the road is open (start -> finish). Crossing FINISH_INDEX ends the race: slow motion + WINNER.
+const START_INDEX = 8;                                          // grid slot a few metres after the start of the road
+const FINISH_INDEX = (() => { // nearest road sample to the finish control point; the road bends on past it
+  const [fx, fz] = CONFIG.track.points[CONFIG.track.finishPoint], k = CONFIG.track.scale;
+  return track.nearest(fx * k, fz * k, -1).i;
+})();
+const game = { finished: false, timeScale: 1 };
+const IDLE_INPUT = { throttle: false, brake: false, handbrake: false, steer: 0 }; // controls are ignored after the finish
+
 /** Put car on the centreline at sample i, facing along the track, standing still. */
 function placeCar(i, lateral = 0) {
   const t = track;
@@ -1214,7 +1279,7 @@ function placeCar(i, lateral = 0) {
   car.vx = car.vz = 0; car.steer = car.yawRate = 0; car.roll = car.pitch = 0;
   car.idx = i; car.lat = lateral; car.onRoad = true;
 }
-placeCar(track.N - 8); // grid slot just behind the start line
+placeCar(START_INDEX);
 for (const f of fields) f.update(car.x, car.z, Infinity); // initial world: build everything in range at once
 
 /* ================================ INPUT ================================== */
@@ -1228,26 +1293,37 @@ window.addEventListener('keydown', (e) => {
 window.addEventListener('keyup', (e) => keys.delete(e.code));
 window.addEventListener('blur', () => keys.clear());
 
+const INPUT = { throttle: false, brake: false, handbrake: false, steer: 0 }; // reused every frame: no per-frame garbage
 function readInput() {
   const left = keys.has('KeyA') || keys.has('ArrowLeft'), right = keys.has('KeyD') || keys.has('ArrowRight');
-  return {
-    throttle: keys.has('KeyW') || keys.has('ArrowUp'),
-    brake: keys.has('KeyS') || keys.has('ArrowDown'),
-    handbrake: keys.has('Space'),
-    steer: (left ? 1 : 0) - (right ? 1 : 0), // +1 = left (heading increases)
-  };
+  INPUT.throttle = keys.has('KeyW') || keys.has('ArrowUp');
+  INPUT.brake = keys.has('KeyS') || keys.has('ArrowDown');
+  INPUT.handbrake = keys.has('Space');
+  INPUT.steer = (left ? 1 : 0) - (right ? 1 : 0); // +1 = left (heading increases)
+  return INPUT;
 }
 
 /* ================================ PHYSICS ================================ */
 function resetCar() {
-  const q = track.nearest(car.x, car.z, -1);
-  placeCar(q.i, 0);
+  if (game.finished) { // after the finish, R starts a new race from the start
+    game.finished = false; game.timeScale = 1;
+    document.getElementById('winner').classList.remove('show');
+    placeCar(START_INDEX);
+  } else {
+    placeCar(track.nearest(car.x, car.z, -1).i, 0);
+  }
   snapCamera();
   toast('RESET');
 }
 
+function finishRace() {
+  game.finished = true;
+  document.getElementById('winner').classList.add('show');
+}
+
 function stepCar(dt, input) {
   const C = CONFIG.car, H = CONFIG.handling, S = CONFIG.surface;
+  if (game.finished) input = IDLE_INPUT; // hands off: the car coasts and brakes by itself
 
   // --- 1. Basis vectors (car frame): forward f, right r (x,z plane) ---
   let fx = Math.sin(car.heading), fz = Math.cos(car.heading);
@@ -1268,6 +1344,8 @@ function stepCar(dt, input) {
     else vF -= C.reverseAccel * dt;                // (nearly) stopped: reverse
   }
   if (input.handbrake) vF = approach(vF, 0, C.handbrakeDecel * dt);
+
+  if (game.finished) vF = approach(vF, 0, C.brakeDecel * 0.45 * dt); // gentle automatic stop after the finish
 
   // Rolling resistance + quadratic drag. dragK is derived so terminal speed == maxSpeed.
   const dragK = (C.acceleration - C.rollingResistance) / (C.maxSpeed * C.maxSpeed);
@@ -1311,20 +1389,27 @@ function stepCar(dt, input) {
   car.idx = q.i; car.lat = q.lat;
   car.onRoad = Math.abs(q.lat) <= track.roadEdge;
 
-  const limit = track.maxLat - C.halfWidth;
-  if (Math.abs(q.lat) > limit) {
-    const s = Math.sign(q.lat), push = Math.abs(q.lat) - limit;
-    car.x -= q.rx * s * push; car.z -= q.rz * s * push;       // pull back inside
-    const nx = q.rx * s, nz = q.rz * s;                        // outward wall normal
+  // Collision against the fence: push the car back and bounce/scrub along the outward normal (nx, nz)
+  const hitFence = (nx, nz) => {
     const vn = car.vx * nx + car.vz * nz;
-    if (vn > 0) {                                              // moving into the wall
+    if (vn > 0) {                                              // moving into the fence
       car.vx -= nx * vn * (1 + S.wallRestitution);
       car.vz -= nz * vn * (1 + S.wallRestitution);
-      const hit = clamp(vn / 20, 0, 1);                        // harder hit = more scrub
-      const k = 1 - (1 - S.wallScrub) * hit;
+      const k = 1 - (1 - S.wallScrub) * clamp(vn / 20, 0, 1);  // harder hit = more scrub
       car.vx *= k; car.vz *= k;
       car.yawRate *= 0.6;
     }
+  };
+  const limit = track.maxLat - C.halfWidth;                    // side fences
+  if (Math.abs(q.lat) > limit) {
+    const s = Math.sign(q.lat), push = Math.abs(q.lat) - limit;
+    car.x -= q.rx * s * push; car.z -= q.rz * s * push;
+    hitFence(q.rx * s, q.rz * s);
+  }
+  if (q.i === 0 || q.i === track.N - 1) {                      // cross fences closing the two ends of the road
+    const dir = q.i === 0 ? -1 : 1, tx = track.tx[q.i] * dir, tz = track.tz[q.i] * dir;
+    const along = (car.x - track.x[q.i]) * tx + (car.z - track.z[q.i]) * tz, capLimit = track.capAlong - C.halfLength;
+    if (along > capLimit) { car.x -= tx * (along - capLimit); car.z -= tz * (along - capLimit); hitFence(tx, tz); }
   }
 
   // --- 7. Visual-only state (wheel spin, body roll/pitch, brake light) ---
@@ -1414,10 +1499,16 @@ function frame(now) {
   last = now;
   if (dt <= 0) return;
 
-  // Sub-step physics so high speeds / low frame rates can't tunnel through walls
-  const steps = Math.max(1, Math.ceil(dt / CONFIG.loop.physicsStep)), h = dt / steps;
+  // Slow motion after the finish: ease the simulation clock down (rendering, camera and effects keep real time)
+  const target = game.finished ? CONFIG.finish.slowMo : 1;
+  game.timeScale += (target - game.timeScale) * (1 - Math.exp(-CONFIG.finish.ease * dt));
+  const simDt = dt * game.timeScale;
+
+  // Sub-step physics so high speeds / low frame rates can't tunnel through the fence
+  const steps = Math.max(1, Math.ceil(simDt / CONFIG.loop.physicsStep)), h = simDt / steps;
   const input = readInput();
   for (let k = 0; k < steps; k++) stepCar(h, input);
+  if (!game.finished && car.idx >= FINISH_INDEX) finishRace();
 
   syncCarMesh();
   updateCamera(dt);
