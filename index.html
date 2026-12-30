@@ -139,6 +139,17 @@ const CONFIG = {
     concrete: { strength: 1.4, scale: 0.7, tile: 4 },
     grass:    { strength: 2.8, scale: 0.8, tile: 7 },
   },
+  // Soft shadows: blurred shadow map from the sun + soft contact blobs under objects.
+  shadow: {
+    type: 'VSM',          // 'VSM' (blurry, adjustable) | 'PCF' (radius works) | 'PCFSoft' (fixed softness)
+    mapSize: 2048,
+    radius: 5,            // blur width: raise for softer edges
+    blurSamples: 14,      // VSM blur quality
+    bias: -0.0004,
+    normalBias: 0.04,
+    blobOpacity: 0.4,     // contact shadow under trees / cones / lamp posts
+    carBlobOpacity: 0.5,  // contact shadow under the car
+  },
   world: {
     treeCount: 230,
     shadows: true,
@@ -173,7 +184,7 @@ const renderer = new THREE.WebGLRenderer({ antialias: true });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.shadowMap.enabled = CONFIG.world.shadows;
-renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.shadowMap.type = { VSM: THREE.VSMShadowMap, PCF: THREE.PCFShadowMap, PCFSoft: THREE.PCFSoftShadowMap }[CONFIG.shadow.type];
 document.body.appendChild(renderer.domElement);
 
 const scene = new THREE.Scene();
@@ -186,10 +197,22 @@ const camera = new THREE.PerspectiveCamera(CONFIG.camera.fovBase, window.innerWi
 scene.add(new THREE.HemisphereLight(0xcfe8ff, 0x4a6b3a, 1.6));
 const sun = new THREE.DirectionalLight(0xfff1d6, 2.4);
 sun.castShadow = CONFIG.world.shadows;
-sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.mapSize.set(CONFIG.shadow.mapSize, CONFIG.shadow.mapSize);
 Object.assign(sun.shadow.camera, { left: -70, right: 70, top: 70, bottom: -70, near: 1, far: 320 });
-sun.shadow.bias = -0.0006;
-sun.shadow.normalBias = 0.05;
+sun.shadow.bias = CONFIG.shadow.bias;
+sun.shadow.normalBias = CONFIG.shadow.normalBias;
+sun.shadow.radius = CONFIG.shadow.radius;           // blur width (VSM / PCF)
+sun.shadow.blurSamples = CONFIG.shadow.blurSamples; // VSM blur quality
+
+/** Radial-gradient disc (transparent edges) used for soft contact shadows. */
+function makeBlobMaterial(opacity) {
+  const cv = document.createElement('canvas'); cv.width = cv.height = 128;
+  const ctx = cv.getContext('2d'), grd = ctx.createRadialGradient(64, 64, 0, 64, 64, 64);
+  grd.addColorStop(0, 'rgba(0,0,0,1)'); grd.addColorStop(0.45, 'rgba(0,0,0,0.55)'); grd.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = grd; ctx.fillRect(0, 0, 128, 128);
+  const tex = new THREE.CanvasTexture(cv);
+  return new THREE.MeshBasicMaterial({ map: tex, transparent: true, opacity, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
+}
 scene.add(sun, sun.target);
 const SUN_OFFSET = new THREE.Vector3(70, 110, 45);
 
@@ -450,7 +473,9 @@ function buildScenery(track) {
   const trunks = new THREE.InstancedMesh(trunkGeo, lambert(0x6b4a2b), trees.length);
   const leaves = new THREE.InstancedMesh(leafGeo, lambert(0xffffff), trees.length * 2);
   const dummy = new THREE.Object3D(), tmpC = new THREE.Color();
+  const blobs = []; // [x, z, diameter] soft contact shadows, drawn in one instanced mesh below
   trees.forEach((t, k) => {
+    blobs.push([t.x, t.z, 6.2 * t.s]);
     dummy.position.set(t.x, 0, t.z); dummy.rotation.set(0, t.rot, 0); dummy.scale.setScalar(t.s); dummy.updateMatrix();
     trunks.setMatrixAt(k, dummy.matrix);
     for (let l = 0; l < 2; l++) { // two stacked cones per tree
@@ -472,6 +497,7 @@ function buildScenery(track) {
     dummy.position.set(track.x[i] - track.tz[i] * s * off, 0, track.z[i] + track.tx[i] * s * off);
     dummy.rotation.set(0, 0, 0); dummy.scale.setScalar(1); dummy.updateMatrix();
     cones.setMatrixAt(k * 2 + m, dummy.matrix);
+    blobs.push([dummy.position.x, dummy.position.z, 2.0]);
   }));
   cones.castShadow = true; g.add(cones);
 
@@ -485,8 +511,18 @@ function buildScenery(track) {
     dummy.position.set(track.x[i] - track.tz[i] * s * off, 0, track.z[i] + track.tx[i] * s * off);
     dummy.rotation.set(0, Math.atan2(track.tx[i], track.tz[i]), 0); dummy.updateMatrix();
     poles.setMatrixAt(k, dummy.matrix); lamps.setMatrixAt(k, dummy.matrix);
+    blobs.push([dummy.position.x, dummy.position.z, 2.2]);
   });
   poles.castShadow = true; g.add(poles, lamps);
+
+  // --- Soft contact shadows: one instanced mesh of blurred dark discs under every ground object ---
+  const blobMesh = new THREE.InstancedMesh(new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2), makeBlobMaterial(CONFIG.shadow.blobOpacity), blobs.length);
+  blobs.forEach(([x, z, d], k) => {
+    dummy.position.set(x, 0.05, z); dummy.rotation.set(0, 0, 0); dummy.scale.set(d, 1, d); dummy.updateMatrix();
+    blobMesh.setMatrixAt(k, dummy.matrix);
+  });
+  blobMesh.renderOrder = 1;
+  g.add(blobMesh);
 
   // --- Distant low-poly mountains ring ---
   const mtnMat = lambert(0x7d8fa8);
@@ -561,6 +597,12 @@ scene.add(track.build());
 
 const carModel = buildCarModel();
 scene.add(carModel.root);
+
+// Soft contact shadow under the car (sits above the kerbs, follows the car every frame)
+const carBlob = new THREE.Mesh(new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2), makeBlobMaterial(CONFIG.shadow.carBlobOpacity));
+carBlob.scale.set(3.4, 1, 5.8);
+carBlob.renderOrder = 2;
+scene.add(carBlob);
 
 const car = {
   x: 0, z: 0, heading: 0, vx: 0, vz: 0,
@@ -756,6 +798,8 @@ function syncCarMesh() {
   const m = carModel;
   m.root.position.set(car.x, 0.08, car.z); // sits on the tarmac surface
   m.root.rotation.y = car.heading;
+  carBlob.position.set(car.x, 0.17, car.z);
+  carBlob.rotation.y = car.heading;
   m.body.rotation.set(car.pitch, 0, car.roll);
   for (const w of m.wheels) w.rotation.x = car.spin;
   for (const p of m.frontPivots) p.rotation.y = car.steer * 0.5; // visual lock ~29deg; +steer = left
