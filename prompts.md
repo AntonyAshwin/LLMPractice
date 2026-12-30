@@ -17,7 +17,9 @@ Every prompt sent so far while building the low-poly racing game ([index.html](i
 | 11 | New assets get all earlier treatments; remove cones, kerbs, gravel; add bushes and wooden fence | `adf533a` |
 | 12 | Log every delta in prompts.md | `adf533a` |
 | 13 | Remove lap/time/last/best HUD and bottom-left control tips | `9eaf780` |
-| 14 | Camera only half as far back at full speed | _not committed yet_ |
+| 14 | Camera only half as far back at full speed | `68a4db7` |
+| 15 | Real mountains (not cones), same-style sky, memory-light | _not committed yet_ |
+| 16 | Mountains too many: back to sparse peaks; clouds stay | _not committed yet_ |
 
 ---
 
@@ -158,10 +160,30 @@ remove, LAP TIME LAST BEST, remove the control tip on the bottom left.
 
 ## 14. Camera distance at full speed
 
-**Commit:** not committed yet.
+**Commit:** `68a4db7daafd714893415679377df8f67c9cfeef` (`68a4db7`) — "4.65"
 
 **Delta:** measured the chase camera at about 20 m behind the car at full speed (9.5 m base + 3.5 m speed stretch + ~7 m of follow lag). Replaced `speedStretch` with `distanceAtMaxSpeed` (10.5) and added `lagCompensation` (0.9), which leads the camera target by the car's velocity so the follow lag no longer pushes the camera back. It now sits at about 10 m at full speed, about half the old distance, and still eases through corners and speed changes.
 
 ```text
 when i reach full speed, the camera is very very far away back, i only want it to be half of the current far away when full speed is achieved
+```
+
+## 15. Mountains, sky and clouds
+
+**Commit:** not committed yet.
+
+**Delta:** replaced the 18 cone "mountains" with two layered ridged-noise ranges (rock, forest and snow tones, baked haze and valley darkening, rock normal map), each cut into 8 sectors that are frustum-culled. Added a faceted low-poly gradient sky dome that follows the camera, and one instanced mesh of low-poly clouds that drifts slowly. All of it is visual-only (no collision), built once with shared materials and no per-frame allocation. The far plane moved to 2000 and the sun glow sprite to 1600 so both sit inside the sky.
+
+```text
+can you ensure the mountains are not just triangles, again, they dont need any collision or anything since car will never reach there, keep memory managment in mind. also the sky, keep it the same style, it doesnt need any collision management or anything that an actual object requires. its only for visual. keep memory management in mind so that the game continues running smoothly
+```
+
+## 16. Fewer mountains
+
+**Commit:** not committed yet.
+
+**Delta:** #15's continuous mountain ranges walled in the whole map, so they are gone. Back to 18 isolated peaks at the original positions and sizes (650-900 m out, 90-210 m tall), but each is still a jagged peak with ridged slopes, rock/forest/snow colours, baked haze and the rock normal map, instead of a plain cone. They are built from 6 shared shapes (about 200 triangles each) as 18 separately culled meshes. The sky dome and clouds are unchanged. `CONFIG.backdrop.ranges` and `sectors` are replaced by `CONFIG.backdrop.mountains`.
+
+```text
+there are way too many mountains, its like the eniter map is border by mountain. keep the mountain like before. the clouds are decent
 ```

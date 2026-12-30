@@ -128,6 +128,8 @@ const CONFIG = {
     asphalt:  { strength: 2.2, scale: 0.9, tile: 5 },
     wood:     { strength: 2.4, scale: 1.0 },          // fence grain
     foliage:  { strength: 2.0, scale: 0.9 },          // bush leaf bumps
+    rock:     { strength: 3.0, scale: 1.0, tile: 140 }, // mountain faces
+    cloud:    { strength: 1.2, scale: 0.4 },          // faint puffiness on clouds
     grass:    { strength: 2.8, scale: 0.8, tile: 7 },
   },
   // Soft shadows: blurred shadow map from the sun + soft contact blobs under objects.
@@ -163,7 +165,7 @@ const CONFIG = {
     nearFade: 34,         // shafts dissolve inside this distance from the camera
     farFade: [260, 750],  // shaft fade-out distance range (fog-like)
     shimmer: 0.18,        // slow brightness drift (0 = static)
-    sunGlowSize: 700,     // size of the sun glow sprite
+    sunGlowSize: 620,     // size of the sun glow sprite
     sunGlowOpacity: 0.9,
   },
   // Selective bloom: ONLY meshes on the bloom layer (headlights, taillights, lamp heads) glow.
@@ -193,6 +195,25 @@ const CONFIG = {
     msaaSamples: 4,       // antialiasing of the final image (0 to disable)
     bloomScale: 0.5,      // bloom pass resolution relative to the main render
     hudHz: 20,            // HUD DOM update rate
+  },
+  // Visual-only backdrop: low-poly mountain ranges, faceted sky dome, drifting clouds.
+  // No collision, no streaming: built ONCE (a handful of meshes, shared materials) and just follows the camera.
+  backdrop: {
+    enabled: true,
+    seed: 2024,
+    // Sparse, isolated distant peaks (like a few far mountains on the horizon, NOT a continuous wall).
+    mountains: {
+      count: 18,
+      radius: [650, 900],       // distance from the world origin
+      height: [90, 210],
+      baseRadius: [80, 170],
+      variants: 6,              // distinct peak shapes, shared by all 18 meshes (memory-light)
+      snowLine: 0.62,           // fraction of height where snow starts
+      low: 0x40604a, mid: 0x6e7c78, high: 0x98a2ac,
+      haze: 0.42,               // baked distance haze (0..1)
+    },
+    sky: { zenith: 0x2f78d2, radius: 1700, cols: 28, rows: 12 },   // horizon colour = CONFIG.fog.color
+    clouds: { count: 32, minHeight: 320, maxHeight: 520, minRadius: 450, maxRadius: 1350, scale: [26, 70], drift: 0.004 },
   },
   // Dense forest on both sides. Built from chunks (track segment x side x depth band) that are
   // created lazily near the car, frustum-culled by three.js, and DISPOSED when far away.
@@ -266,7 +287,7 @@ const scene = new THREE.Scene();
 scene.background = new THREE.Color(SKY);          // same colour as the fog -> seamless horizon
 scene.fog = new THREE.FogExp2(SKY, CONFIG.fog.density);
 
-const camera = new THREE.PerspectiveCamera(CONFIG.camera.fovBase, window.innerWidth / window.innerHeight, 0.5, 1800);
+const camera = new THREE.PerspectiveCamera(CONFIG.camera.fovBase, window.innerWidth / window.innerHeight, 0.5, 2000);
 
 // Lights: soft sky/ground fill + a sun that follows the car (keeps shadow map tight)
 scene.add(new THREE.HemisphereLight(0xcfe8ff, 0x4a6b3a, 1.6));
@@ -357,6 +378,8 @@ const SURFACE_MAPS = (() => {
   return {
     asphalt: makeNormalMap({ octaves: [{ cells: 8, amp: 0.5 }, { cells: 32, amp: 0.3 }], grain: 0.5, strength: d.asphalt.strength, seed: 11 }),
     wood: makeNormalMap({ octaves: [{ cells: [2, 24], amp: 0.6 }, { cells: [4, 64], amp: 0.35 }], grain: 0.12, strength: d.wood.strength, seed: 55 }),
+    rock: makeNormalMap({ octaves: [{ cells: 5, amp: 0.7 }, { cells: 20, amp: 0.5 }, { cells: 64, amp: 0.25 }], grain: 0.2, strength: d.rock.strength, seed: 77 }),
+    cloud: makeNormalMap({ octaves: [{ cells: 4, amp: 0.7 }, { cells: 16, amp: 0.3 }], grain: 0.05, strength: d.cloud.strength, seed: 88 }),
     foliage: makeNormalMap({ octaves: [{ cells: 6, amp: 0.6 }, { cells: 24, amp: 0.5 }], grain: 0.3, strength: d.foliage.strength, seed: 66 }),
     grass: makeNormalMap({ octaves: [{ cells: 12, amp: 0.7 }, { cells: 48, amp: 0.5 }], grain: 0.3, strength: d.grass.strength, seed: 44 }),
   };
@@ -513,7 +536,6 @@ class Track {
 
 /* ============================== SCENERY ================================== */
 function buildScenery(track) {
-  const rand = mulberry32(CONFIG.world.seed);
   const g = new THREE.Group();
   const N = track.N, wl = track.cfg.wallOffset;
 
@@ -572,15 +594,6 @@ function buildScenery(track) {
     g.add(aoMesh);
   }
 
-  // --- Distant low-poly mountains ring ---
-  const mtnMat = lambert(0x9db6d2, { fog: false }); // fog:false + pre-hazed colour: stays visible above the tree line
-  for (let k = 0; k < 18; k++) {
-    const a = (k / 18) * Math.PI * 2 + rand() * 0.2, r = 650 + rand() * 250, h = 90 + rand() * 120;
-    const m = new THREE.Mesh(new THREE.ConeGeometry(70 + rand() * 80, h, 5 + ((rand() * 2) | 0)), mtnMat);
-    m.position.set(Math.cos(a) * r, h / 2 - 2, Math.sin(a) * r);
-    m.rotation.y = rand() * Math.PI;
-    g.add(m);
-  }
   return g;
 }
 
@@ -862,6 +875,133 @@ const fields = [forest, bushes, fence];
 for (const f of fields) dynamicRoot.add(f.group);
 scene.add(track.build());
 
+/* ======================= BACKDROP: MOUNTAINS / SKY / CLOUDS ======================= */
+/**
+ * Purely visual, built once, nothing to stream or dispose:
+ *  - MOUNTAINS: 18 isolated jagged peaks built from 6 shared shapes (a polar grid of ~200 low-poly faces,
+ *    jittered, ridged-noise slopes, vertex-coloured rock/forest/snow with baked haze + base darkening, rock
+ *    normal map). Each peak is its own mesh, so off-screen peaks are frustum-culled.
+ *  - SKY: a faceted low-poly dome (per-face colour gradient, horizon colour = fog colour so it melts into the
+ *    distance). One mesh, re-centred on the camera every frame, never culled, depth-test off.
+ *  - CLOUDS: ONE instanced mesh of flattened low-poly puffs with baked underside shading. The group follows the
+ *    camera and drifts slowly (a single rotation per frame, no per-cloud work).
+ * All three use shared materials, no collision, no physics, no per-frame allocation. They are ordinary static
+ * meshes, so the bloom pass blacks them out like any other non-emissive surface.
+ */
+function createBackdrop() {
+  const B = CONFIG.backdrop, group = new THREE.Group(); group.name = 'backdrop';
+  if (!B.enabled) return { group, update() {} };
+  const haze = new THREE.Color(CONFIG.fog.color);
+
+  // --- deterministic ridged value-noise (cheap, no textures) ---
+  const hash2 = (x, z, k) => { const v = Math.sin(x * 127.1 + z * 311.7 + k * 74.7) * 43758.5453; return v - Math.floor(v); };
+  const vnoise = (x, z, k) => {
+    const x0 = Math.floor(x), z0 = Math.floor(z), fx = smoothstep(0, 1, x - x0), fz = smoothstep(0, 1, z - z0);
+    const a = hash2(x0, z0, k), b = hash2(x0 + 1, z0, k), c = hash2(x0, z0 + 1, k), d = hash2(x0 + 1, z0 + 1, k);
+    return (a + (b - a) * fx) * (1 - fz) + (c + (d - c) * fx) * fz;
+  };
+  const ridged = (x, z, k) => { // sharp crests: 1-|2n-1|, squared, 4 octaves
+    let sum = 0, amp = 1, f = 1, norm = 0;
+    for (let o = 0; o < 4; o++) { const n = 1 - Math.abs(2 * vnoise(x * f, z * f, k + o) - 1); sum += n * n * amp; norm += amp; amp *= 0.5; f *= 2.1; }
+    return sum / norm;
+  };
+
+  // --- mountains: a few isolated jagged peaks. 6 shared shapes, 18 meshes (each culled on its own) ---
+  const M = B.mountains, rockMat = surfaceMaterial('rock', { vertexColors: true, side: THREE.DoubleSide, fog: false }); // fog off: haze is baked in
+  const lo = new THREE.Color(M.low), mid = new THREE.Color(M.mid), hi = new THREE.Color(M.high), snow = new THREE.Color(0xf1f5fa), tmp = new THREE.Color();
+  const SEG = 14, ROWS = 7; // angular x radial subdivisions of one peak: 14 * 7 * 2 = 196 triangles
+  function peakGeometry(seed) {
+    const rnd = mulberry32(B.seed + seed * 131);
+    const ox = rnd() * 100, oz = rnd() * 100; // sample the noise at a different place per variant
+    const pos = [], col = [], uv = [];
+    // precompute grid so shared edges match exactly (flat faces, no cracks)
+    const G = [];
+    for (let i = 0; i <= ROWS; i++) { G.push([]); for (let j = 0; j <= SEG; j++) {
+      const jj = j % SEG, t = i / ROWS, th = (jj / SEG) * Math.PI * 2;
+      const baseR = 1 + 0.28 * (vnoise(Math.cos(th) * 1.3 + ox, Math.sin(th) * 1.3 + oz, 3) - 0.5) * 2;   // irregular footprint
+      const rr = baseR * (1 - t) * (0.92 + (hash2(jj, i, seed) - 0.5) * 0.28 * (i > 0 && i < ROWS ? 1 : 0)); // jittered rings
+      const x = Math.cos(th) * rr, z = Math.sin(th) * rr;
+      const crest = ridged(x * 1.8 + ox, z * 1.8 + oz, B.seed + seed);                                        // ridges running down the slopes
+      const prof = Math.pow(t, 1.15);                                                                          // steep cone profile: 0 at the base ring, 1 at the apex
+      const hf = clamp(prof * (0.72 + 0.55 * crest), 0, 1);
+      const y = hf - 0.03;
+      const snowLine = M.snowLine + (vnoise(x * 5 + ox, z * 5 + oz, 9) - 0.5) * 0.16;
+      if (hf < 0.3) tmp.copy(lo).lerp(mid, hf / 0.3); else tmp.copy(mid).lerp(hi, clamp((hf - 0.3) / 0.35, 0, 1));
+      if (hf > snowLine) tmp.lerp(snow, clamp((hf - snowLine) / 0.07, 0, 1));
+      tmp.multiplyScalar(0.7 + 0.3 * smoothstep(0, 0.35, hf));  // baked AO: dark base/valleys
+      tmp.lerp(haze, M.haze);                                    // atmospheric perspective
+      G[i].push([x, y, z, tmp.r, tmp.g, tmp.b]);
+    } }
+    const push = (v) => { pos.push(v[0], v[1], v[2]); col.push(v[3], v[4], v[5]); uv.push(v[0] * 2.2, v[2] * 2.2); };
+    for (let i = 0; i < ROWS; i++) for (let j = 0; j < SEG; j++) {
+      const a = G[i][j], b = G[i][j + 1], c = G[i + 1][j], d = G[i + 1][j + 1];
+      [a, c, b, b, c, d].forEach(push);
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+    g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+    g.computeVertexNormals(); g.computeBoundingSphere();
+    return g;
+  }
+  const peaks = Array.from({ length: M.variants }, (_, v) => peakGeometry(v + 1));
+  const rndM = mulberry32(B.seed + 3);
+  for (let k = 0; k < M.count; k++) {
+    const a = (k / M.count) * Math.PI * 2 + rndM() * 0.2, r = M.radius[0] + rndM() * (M.radius[1] - M.radius[0]);
+    const h = M.height[0] + rndM() * (M.height[1] - M.height[0]), br = M.baseRadius[0] + rndM() * (M.baseRadius[1] - M.baseRadius[0]);
+    const m = new THREE.Mesh(peaks[k % M.variants], rockMat); // no castShadow/receiveShadow: far outside the shadow frustum
+    m.position.set(Math.cos(a) * r, -1, Math.sin(a) * r); m.scale.set(br, h, br); m.rotation.y = rndM() * Math.PI * 2;
+    group.add(m);
+  }
+
+  // --- sky dome: faceted low-poly gradient, per-face colour ---
+  const SK = B.sky, zen = new THREE.Color(SK.zenith);
+  const dome = new THREE.SphereGeometry(SK.radius, SK.cols, SK.rows).toNonIndexed();
+  {
+    const pos = dome.attributes.position, col = new Float32Array(pos.count * 3), c = new THREE.Color(), rndS = mulberry32(B.seed + 5);
+    for (let f = 0; f < pos.count; f += 3) {
+      const y = (pos.getY(f) + pos.getY(f + 1) + pos.getY(f + 2)) / 3 / SK.radius;      // face centre height -1..1
+      const t = Math.pow(clamp(y, 0, 1), 0.55);                                          // fast fade from horizon, slow toward zenith
+      c.copy(haze).lerp(zen, t).multiplyScalar(0.97 + rndS() * 0.06);                    // tiny per-face jitter = visible facets
+      for (let v = 0; v < 3; v++) { col[(f + v) * 3] = c.r; col[(f + v) * 3 + 1] = c.g; col[(f + v) * 3 + 2] = c.b; }
+    }
+    dome.setAttribute('color', new THREE.BufferAttribute(col, 3));
+    dome.deleteAttribute('uv'); dome.deleteAttribute('normal');
+  }
+  const sky = new THREE.Mesh(dome, new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.BackSide, fog: false, depthWrite: false, depthTest: false }));
+  sky.renderOrder = -100; sky.frustumCulled = false;
+  group.add(sky);
+
+  // --- clouds: ONE instanced mesh, 4 flattened icosahedra merged per cloud (80 triangles) ---
+  const CL = B.clouds, rndC = mulberry32(B.seed + 9);
+  const lump = (r, x, y, z) => {
+    const g = new THREE.IcosahedronGeometry(r, 0); g.scale(1.3, 0.55, 1); g.translate(x, y, z);
+    return bakeColor(g, 0xffffff, (yy) => 0.74 + 0.26 * smoothstep(-0.5, 0.45, yy)); // baked AO: shaded underside
+  };
+  const lumps = [lump(1.0, 0, 0, 0), lump(0.8, 1.35, -0.12, 0.25), lump(0.85, -1.3, -0.08, -0.2), lump(0.65, 0.2, 0.32, -0.1)];
+  const cloudGeo = mergeGeometries(lumps); lumps.forEach((l) => l.dispose());
+  const cloudMat = surfaceMaterial('cloud', { vertexColors: true, fog: false, emissive: new THREE.Color(0xc4d2e6), emissiveIntensity: 0.65 }); // emissive lift keeps undersides pale, not grey
+  const clouds = new THREE.InstancedMesh(cloudGeo, cloudMat, CL.count), d = new THREE.Object3D();
+  for (let k = 0; k < CL.count; k++) {
+    const a = rndC() * Math.PI * 2, r = CL.minRadius + rndC() * (CL.maxRadius - CL.minRadius), s = CL.scale[0] + rndC() * (CL.scale[1] - CL.scale[0]);
+    d.position.set(Math.cos(a) * r, CL.minHeight + rndC() * (CL.maxHeight - CL.minHeight), Math.sin(a) * r);
+    d.rotation.set(0, rndC() * 6.283, 0); d.scale.set(s, s * (0.7 + rndC() * 0.4), s * (0.8 + rndC() * 0.5)); d.updateMatrix();
+    clouds.setMatrixAt(k, d.matrix);
+  }
+  clouds.matrixAutoUpdate = false; clouds.frustumCulled = false;   // ring around the camera: always (partly) in view
+  const cloudRig = new THREE.Group(); cloudRig.add(clouds); group.add(cloudRig);
+
+  return {
+    group,
+    /** Keep sky + clouds centred on the camera (they're "at infinity"); drift the clouds. */
+    update(cam, dt) {
+      sky.position.copy(cam.position);
+      cloudRig.position.set(cam.position.x, 0, cam.position.z);
+      cloudRig.rotation.y += CL.drift * dt;
+    },
+  };
+}
+
 /* ========================== VOLUMETRIC LIGHT ============================= */
 /**
  * Stylised god rays: open, slightly tapered cylinders aligned with the sun direction,
@@ -941,12 +1081,14 @@ function buildVolumetricLight(trackRef) {
     group, glow,
     update(timeSec) {
       material.uniforms.uTime.value = timeSec;
-      glow.position.copy(camera.position).addScaledVector(SUN_DIR, 1800); // always "at infinity"
+      glow.position.copy(camera.position).addScaledVector(SUN_DIR, 1600); // always "at infinity" (inside the far plane, in front of the sky dome)
     },
   };
 }
 const volumetric = buildVolumetricLight(track);
 scene.add(volumetric.group);
+const backdrop = createBackdrop();
+scene.add(backdrop.group);
 
 const carModel = buildCarModel();
 scene.add(carModel.root);
@@ -1279,6 +1421,7 @@ function frame(now) {
 
   syncCarMesh();
   updateCamera(dt);
+  backdrop.update(camera, dt);
   hudTimer += dt;
   if (hudTimer >= 1 / CONFIG.performance.hudHz) { hudTimer = 0; updateHud(); } // DOM writes are costly: throttle
   forestTimer += dt;
