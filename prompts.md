@@ -16,7 +16,8 @@ Every prompt sent so far while building the low-poly racing game ([index.html](i
 | 10 | Fill prompts.md with all prompts and commit hashes | `c62ba98` |
 | 11 | New assets get all earlier treatments; remove cones, kerbs, gravel; add bushes and wooden fence | `adf533a` |
 | 12 | Log every delta in prompts.md | `adf533a` |
-| 13 | Remove lap/time/last/best HUD and bottom-left control tips | _not committed yet_ |
+| 13 | Remove lap/time/last/best HUD and bottom-left control tips | `9eaf780` |
+| 14 | Camera only half as far back at full speed | _not committed yet_ |
 
 ---
 
@@ -147,10 +148,20 @@ for every delta fill the prompt.md
 
 ## 13. Strip the lap HUD and control tips
 
-**Commit:** not committed yet.
+**Commit:** `9eaf7801a510a10c8df173eb258adda379df5ff5` (`9eaf780`) — "4.32"
 
 **Delta:** removed the top-left LAP / TIME / LAST / BEST box and the bottom-left control-tips box from the HUD. Since nothing displays lap data any more, the lap-counting code (checkpoints, timers, lap toasts, `fmtTime`) was removed too. The HUD now shows speed (plus the "OFF ROAD" / "WRONG WAY" warning and the reset toast). The checkered start line stays as road decoration.
 
 ```text
 remove, LAP TIME LAST BEST, remove the control tip on the bottom left.
+```
+
+## 14. Camera distance at full speed
+
+**Commit:** not committed yet.
+
+**Delta:** measured the chase camera at about 20 m behind the car at full speed (9.5 m base + 3.5 m speed stretch + ~7 m of follow lag). Replaced `speedStretch` with `distanceAtMaxSpeed` (10.5) and added `lagCompensation` (0.9), which leads the camera target by the car's velocity so the follow lag no longer pushes the camera back. It now sits at about 10 m at full speed, about half the old distance, and still eases through corners and speed changes.
+
+```text
+when i reach full speed, the camera is very very far away back, i only want it to be half of the current far away when full speed is achieved
 ```

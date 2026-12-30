@@ -104,7 +104,8 @@ const CONFIG = {
     headingLag: 4.5,         // higher = camera swings behind faster (1/s)
     positionLag: 9,          // higher = tighter follow (1/s)
     lookLag: 14,
-    speedStretch: 3.5,       // extra distance at top speed
+    distanceAtMaxSpeed: 10.5, // target metres behind the car at full speed (measured ~10; was ~20 with the old stretch + follow lag)
+    lagCompensation: 0.9,    // 0..1 how much of the speed-induced follow lag is cancelled (1 = rigid, 0 = camera trails far behind)
     fovBase: 62,
     fovBoost: 14,            // extra FOV at top speed
   },
@@ -1201,7 +1202,7 @@ const camLook = new THREE.Vector3();
 const _v = new THREE.Vector3();
 
 function desiredCamera(out, heading, speedNorm) {
-  const cc = CONFIG.camera, d = cc.distance + cc.speedStretch * speedNorm;
+  const cc = CONFIG.camera, d = cc.distance + (cc.distanceAtMaxSpeed - cc.distance) * speedNorm;
   return out.set(car.x - Math.sin(heading) * d, cc.height, car.z - Math.cos(heading) * d);
 }
 function lookTarget(out) {
@@ -1218,7 +1219,12 @@ function updateCamera(dt) {
   const cc = CONFIG.camera;
   const speedNorm = clamp(Math.hypot(car.vx, car.vz) / CONFIG.car.maxSpeed, 0, 1);
   camHeading += angleDiff(car.heading, camHeading) * (1 - Math.exp(-cc.headingLag * dt)); // lagged swing-behind
-  camera.position.lerp(desiredCamera(_v, camHeading, speedNorm), 1 - Math.exp(-cc.positionLag * dt));
+  // A lagged follow trails the car by (speed / positionLag) metres at steady speed. Lead the target by
+  // that amount so the camera keeps its distance at full speed, yet still eases through speed changes/corners.
+  desiredCamera(_v, camHeading, speedNorm);
+  const lead = cc.lagCompensation / cc.positionLag;
+  _v.x += car.vx * lead; _v.z += car.vz * lead;
+  camera.position.lerp(_v, 1 - Math.exp(-cc.positionLag * dt));
   camLook.lerp(lookTarget(_v), 1 - Math.exp(-cc.lookLag * dt));
   camera.lookAt(camLook);
   const fov = cc.fovBase + cc.fovBoost * speedNorm * speedNorm;
