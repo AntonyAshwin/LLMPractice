@@ -150,9 +150,9 @@ const CONFIG = {
   // Soft shadows: blurred shadow map from the sun + soft contact blobs under objects.
   shadow: {
     type: 'VSM',          // 'VSM' (blurry, adjustable) | 'PCF' (radius works) | 'PCFSoft' (fixed softness)
-    mapSize: 2048,
-    radius: 5,            // blur width: raise for softer edges
-    blurSamples: 14,      // VSM blur quality
+    mapSize: 1536,        // 2048 = crisper but slower
+    radius: 4,            // blur width: raise for softer edges
+    blurSamples: 8,       // VSM blur quality (cost!)
     bias: -0.0004,
     normalBias: 0.04,
     blobOpacity: 0.4,     // contact shadow under trees / cones / lamp posts
@@ -169,7 +169,7 @@ const CONFIG = {
     objectOpacity: 0.55,  // extra AO ring under trees / cones / lamp posts / gantry pillars
   },
   // Light haze: colour is shared with the sky so distant mountains melt into the horizon.
-  fog: { color: 0xbcd8ee, near: 70, far: 1000 },
+  fog: { color: 0x86c0f2, near: 70, far: 1000 },
   // Sun direction. Lower elevation = longer shadows and more visible light shafts.
   sun: { azimuth: 55, elevation: 34 }, // degrees; azimuth 0 = +Z, 90 = +X
   // Volumetric light: soft additive god-ray shafts along the sun direction + sun glow.
@@ -194,9 +194,25 @@ const CONFIG = {
     radius: 0.55,         // glow spread
     threshold: 0.0,       // everything non-emissive is black in the bloom pass, so 0 is right
     headlight: 2.6,       // headlight emissive intensity
-    tailIdle: 0.35,       // taillight intensity while coasting
+    tailIdle: 0.18,       // taillight intensity while coasting
     tailBrake: 3.2,       // taillight intensity while braking
     lamp: 2.4,            // lamp-post head intensity
+  },
+  // Rendering: ACES filmic tone mapping + exposure (applied by OutputPass, after bloom is added in HDR).
+  render: {
+    toneMapping: 'ACES',  // 'ACES' | 'None'
+    exposure: 1.1,        // global brightness; raise if the scene looks dull, lower if highlights clip
+  },
+  // Keeps the game smooth: render resolution is lowered automatically when frames get slow.
+  performance: {
+    adaptive: true,
+    maxPixelRatio: 2,     // never render above this (also capped by devicePixelRatio)
+    minPixelRatio: 0.6,   // never drop below this
+    slowMs: 21,           // average frame time above this -> reduce resolution (~48 fps)
+    fastMs: 17.6,         // below this for a while -> try raising resolution again
+    msaaSamples: 4,       // antialiasing of the final image (0 to disable)
+    bloomScale: 0.5,      // bloom pass resolution relative to the main render
+    hudHz: 20,            // HUD DOM update rate
   },
   world: {
     treeCount: 230,
@@ -229,8 +245,12 @@ const fmtTime = (t) => {
 
 /* ============================ RENDERER / SCENE =========================== */
 const SKY = CONFIG.fog.color;
-const renderer = new THREE.WebGLRenderer({ antialias: true });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+// antialias:false -> MSAA is done on the post-processing target instead (see POST section)
+const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
+const BASE_PIXEL_RATIO = Math.min(window.devicePixelRatio, CONFIG.performance.maxPixelRatio);
+renderer.setPixelRatio(BASE_PIXEL_RATIO);
+renderer.toneMapping = CONFIG.render.toneMapping === 'ACES' ? THREE.ACESFilmicToneMapping : THREE.NoToneMapping;
+renderer.toneMappingExposure = CONFIG.render.exposure;
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.shadowMap.enabled = CONFIG.world.shadows;
 renderer.shadowMap.type = { VSM: THREE.VSMShadowMap, PCF: THREE.PCFShadowMap, PCFSoft: THREE.PCFSoftShadowMap }[CONFIG.shadow.type];
@@ -275,7 +295,7 @@ window.addEventListener('resize', () => {
   camera.aspect = window.innerWidth / window.innerHeight;
   camera.updateProjectionMatrix();
   renderer.setSize(window.innerWidth, window.innerHeight);
-  if (typeof post !== 'undefined' && post) post.setSize(window.innerWidth, window.innerHeight);
+  post.setSize(window.innerWidth, window.innerHeight); // (resize only fires after startup, so `post` exists)
 });
 
 /* ======================== PROCEDURAL NORMAL MAPS ========================= */
@@ -740,6 +760,7 @@ function buildVolumetricLight(trackRef) {
         float drift = 1.0 - uShimmer + uShimmer * (0.5 + 0.5 * sin(uTime * 0.7 + vWP.x * 0.043 + vWP.z * 0.037));
         float a = core * along * nearF * farF * drift * uIntensity;
         gl_FragColor = vec4(uColor, a);                                   // additive blending
+        #include <tonemapping_fragment>
         #include <colorspace_fragment>
       }`,
     transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide, fog: false,
@@ -793,66 +814,104 @@ carBlob.scale.set(3.4, 1, 5.8);
 carBlob.renderOrder = 2;
 scene.add(carBlob);
 
-/* ====================== POST: SELECTIVE BLOOM ============================ */
+/* ================== POST: MSAA + SELECTIVE BLOOM + ACES ================== */
 /**
- * Classic selective-bloom pipeline:
- *   1. bloom pass : every mesh NOT on BLOOM_LAYER is swapped to black, background + fog off,
- *                   so only emissive surfaces remain (and geometry still occludes them) -> blur.
- *   2. final pass : normal render (4x MSAA half-float target) + bloom texture added on top,
- *                   then OutputPass converts to the screen colour space.
+ * Pipeline (all in linear half-float HDR until the very end):
+ *   bloom pass  : (optional) every mesh NOT on BLOOM_LAYER is swapped to black, background + fog off,
+ *                 so only emissive surfaces remain (geometry still occludes them) -> blurred, half-res.
+ *   final pass  : normal render into a 4x MSAA target, + bloom texture added on top,
+ *   OutputPass  : ACES tone mapping + exposure + sRGB conversion, drawn to the canvas.
+ * Tone mapping happens last so HDR emissives (>1) roll off smoothly instead of clipping.
  */
 const post = (() => {
-  const B = CONFIG.bloom;
-  if (!B.enabled) return null;
-  const pr = renderer.getPixelRatio(), w = window.innerWidth, h = window.innerHeight;
+  const B = CONFIG.bloom, P = CONFIG.performance;
+  const w = window.innerWidth, h = window.innerHeight;
+  let pr = BASE_PIXEL_RATIO;
 
-  // Bloom composer (not shown on screen; its result is read as a texture)
-  const bloomComposer = new EffectComposer(renderer);
-  bloomComposer.renderToScreen = false;
-  bloomComposer.addPass(new RenderPass(scene, camera));
-  const bloomPass = new UnrealBloomPass(new THREE.Vector2(w, h), B.strength, B.radius, B.threshold);
-  bloomComposer.addPass(bloomPass);
-
-  // Final composer: MSAA target so edges stay smooth even with post-processing
-  const finalRT = new THREE.WebGLRenderTarget(w * pr, h * pr, { type: THREE.HalfFloatType, samples: 4 });
+  // Final composer: MSAA half-float target (created at CSS size, scaled by pixel ratio below)
+  const finalRT = new THREE.WebGLRenderTarget(w, h, { type: THREE.HalfFloatType, samples: P.msaaSamples });
   const finalComposer = new EffectComposer(renderer, finalRT);
+  finalComposer.renderTarget2.samples = 0; // ping-pong buffer doesn't need MSAA (saves memory/bandwidth)
   finalComposer.addPass(new RenderPass(scene, camera));
-  const mixPass = new ShaderPass(new THREE.ShaderMaterial({
-    uniforms: { baseTexture: { value: null }, bloomTexture: { value: bloomComposer.renderTarget2.texture } },
-    vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
-    fragmentShader: 'uniform sampler2D baseTexture; uniform sampler2D bloomTexture; varying vec2 vUv;' +
-      'void main(){ gl_FragColor = texture2D(baseTexture, vUv) + vec4(texture2D(bloomTexture, vUv).rgb, 0.0); }',
-  }), 'baseTexture');
-  mixPass.needsSwap = true;
-  finalComposer.addPass(mixPass);
-  finalComposer.addPass(new OutputPass());
 
-  // Static scene: collect everything that must go black during the bloom pass once.
-  const darkMat = new THREE.MeshBasicMaterial({ color: 0x000000 });
-  const toDarken = [];
-  scene.traverse((o) => { if (o.isMesh && !o.layers.test(bloomLayerMask())) toDarken.push([o, o.material]); });
-  function bloomLayerMask() { const l = new THREE.Layers(); l.set(BLOOM_LAYER); return l; }
-  const black = new THREE.Color(0x000000);
+  // Optional bloom composer (rendered offscreen at reduced resolution)
+  let bloomComposer = null, darkMat = null, toDarken = [], black = null;
+  if (B.enabled) {
+    bloomComposer = new EffectComposer(renderer);
+    bloomComposer.renderToScreen = false;
+    bloomComposer.addPass(new RenderPass(scene, camera));
+    bloomComposer.addPass(new UnrealBloomPass(new THREE.Vector2(w, h), B.strength, B.radius, B.threshold));
+
+    const mixPass = new ShaderPass(new THREE.ShaderMaterial({
+      uniforms: { baseTexture: { value: null }, bloomTexture: { value: bloomComposer.renderTarget2.texture } },
+      vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+      fragmentShader: 'uniform sampler2D baseTexture; uniform sampler2D bloomTexture; varying vec2 vUv;' +
+        'void main(){ gl_FragColor = texture2D(baseTexture, vUv) + vec4(texture2D(bloomTexture, vUv).rgb, 0.0); }',
+    }), 'baseTexture');
+    finalComposer.addPass(mixPass);
+
+    // Static scene: collect everything that must go black during the bloom pass once.
+    darkMat = new THREE.MeshBasicMaterial({ color: 0x000000 });
+    black = new THREE.Color(0x000000);
+    const mask = new THREE.Layers(); mask.set(BLOOM_LAYER);
+    scene.traverse((o) => { if (o.isMesh && !o.layers.test(mask)) toDarken.push([o, o.material]); });
+  }
+  finalComposer.addPass(new OutputPass()); // tone mapping + colour space
+
+  function resize(W, H) {
+    finalComposer.setPixelRatio(pr); finalComposer.setSize(W, H);
+    if (bloomComposer) { bloomComposer.setPixelRatio(pr * P.bloomScale); bloomComposer.setSize(W, H); }
+  }
+  resize(w, h);
 
   return {
-    setSize(W, H) {
-      bloomComposer.setPixelRatio(renderer.getPixelRatio()); bloomComposer.setSize(W, H);
-      finalComposer.setPixelRatio(renderer.getPixelRatio()); finalComposer.setSize(W, H);
+    get pixelRatio() { return pr; },
+    setSize(W, H) { resize(W, H); },
+    /** Change render resolution on the fly (used by the adaptive quality controller). */
+    setPixelRatio(v) {
+      pr = v; renderer.setPixelRatio(v); // also resizes the canvas drawing buffer
+      resize(window.innerWidth, window.innerHeight);
     },
     render() {
-      const bg = scene.background, fog = scene.fog, glow = volumetric.glow;
-      // --- bloom pass: only emissive meshes keep their colour ---
-      for (const [o] of toDarken) o.material = darkMat;
-      scene.background = black; scene.fog = null; if (glow) glow.visible = false;
-      renderer.shadowMap.autoUpdate = false; renderer.shadowMap.needsUpdate = true; // shadow map is refreshed once per frame
-      bloomComposer.render();
-      // --- restore + final pass ---
-      for (const [o, m] of toDarken) o.material = m;
-      scene.background = bg; scene.fog = fog; if (glow) glow.visible = true;
+      if (bloomComposer) {
+        const bg = scene.background, fog = scene.fog, glow = volumetric.glow;
+        for (const [o] of toDarken) o.material = darkMat;       // bloom pass: only emissives keep colour
+        scene.background = black; scene.fog = null; if (glow) glow.visible = false;
+        renderer.shadowMap.autoUpdate = false; renderer.shadowMap.needsUpdate = true; // refresh shadow map once per frame
+        bloomComposer.render();
+        for (const [o, m] of toDarken) o.material = m;          // restore for the real render
+        scene.background = bg; scene.fog = fog; if (glow) glow.visible = true;
+      }
       finalComposer.render();
     },
   };
 })();
+
+/* ===================== ADAPTIVE RESOLUTION CONTROLLER ==================== */
+/** Watches average frame time; lowers render resolution when slow, cautiously raises it when there's headroom. */
+const perf = { ema: 16.7, frames: 0, lastChange: 0, goodSince: 0, ceiling: BASE_PIXEL_RATIO, lastRaiseAt: -1e9, lastRaisePr: BASE_PIXEL_RATIO };
+function updateAdaptiveResolution(rawMs, now) {
+  const P = CONFIG.performance;
+  if (!P.adaptive || rawMs > 250) return;                 // ignore tab-switch hitches
+  perf.frames++;
+  perf.ema += (rawMs - perf.ema) * 0.06;
+  if (perf.frames < 90 || now - perf.lastChange < 2000) return; // warm-up + cooldown between changes
+  const cur = post.pixelRatio;
+  if (perf.ema > P.slowMs) {
+    const next = Math.max(P.minPixelRatio, +(cur * 0.85).toFixed(2));
+    if (next < cur) {
+      if (now - perf.lastRaiseAt < 8000) perf.ceiling = perf.lastRaisePr; // raising failed -> don't go back up there
+      post.setPixelRatio(next); perf.lastChange = now; perf.goodSince = now; perf.ema = P.fastMs;
+    }
+  } else if (perf.ema < P.fastMs) {
+    if (perf.goodSince === 0) perf.goodSince = now;
+    if (now - perf.goodSince > 5000 && cur < perf.ceiling) {
+      const next = Math.min(perf.ceiling, +(cur * 1.12).toFixed(2));
+      perf.lastRaiseAt = now; perf.lastRaisePr = cur;
+      post.setPixelRatio(next); perf.lastChange = now; perf.goodSince = now;
+    }
+  } else perf.goodSince = 0;
+}
 
 const car = {
   x: 0, z: 0, heading: 0, vx: 0, vz: 0,
@@ -1080,9 +1139,11 @@ function updateHud() {
 /* ================================== LOOP ================================= */
 snapCamera();
 let last = performance.now();
+let hudTimer = 0;
 function frame(now) {
   requestAnimationFrame(frame);
-  const dt = Math.min((now - last) / 1000, CONFIG.loop.maxDt); // clamped delta time
+  const rawMs = now - last;
+  const dt = Math.min(rawMs / 1000, CONFIG.loop.maxDt); // clamped delta time
   last = now;
   if (dt <= 0) return;
 
@@ -1094,9 +1155,11 @@ function frame(now) {
   updateLaps(dt);
   syncCarMesh();
   updateCamera(dt);
-  updateHud();
+  hudTimer += dt;
+  if (hudTimer >= 1 / CONFIG.performance.hudHz) { hudTimer = 0; updateHud(); } // DOM writes are costly: throttle
   volumetric.update(now / 1000);
-  if (post) post.render(); else renderer.render(scene, camera);
+  post.render();
+  updateAdaptiveResolution(rawMs, now);
 }
 requestAnimationFrame(frame);
 </script>
