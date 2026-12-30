@@ -107,7 +107,7 @@ const CONFIG = {
   surface: {
     offRoadDrag: 1.7,        // extra linear drag on gravel/grass (1/s)
     offRoadGripScale: 0.55,  // grip multiplier on gravel/grass
-    wallRestitution: 0.25,   // bounce off the barrier
+    wallRestitution: 0.25,   // bounce off the track boundary
     wallScrub: 0.80,         // speed kept after a hard wall hit (1 = no loss)
   },
   camera: {
@@ -127,9 +127,7 @@ const CONFIG = {
     samples: 600,            // centreline resolution
     halfWidth: 9,            // half road width
     kerbWidth: 1.4,
-    wallOffset: 15,          // lateral distance of the barrier from centreline
-    wallHeight: 1.3,
-    wallThickness: 0.8,
+    wallOffset: 15,          // lateral distance of the (invisible) track boundary from the centreline
     // [x, z] control points of the closed loop, driven in this order.
     // Start/finish line sits at the first point; the grid is just behind it.
     points: [
@@ -144,7 +142,6 @@ const CONFIG = {
   surfaceDetail: {
     asphalt:  { strength: 2.2, scale: 0.9, tile: 5 },
     gravel:   { strength: 4.5, scale: 1.3, tile: 3 },
-    concrete: { strength: 1.4, scale: 0.7, tile: 4 },
     grass:    { strength: 2.8, scale: 0.8, tile: 7 },
   },
   // Soft shadows: blurred shadow map from the sun + soft contact blobs under objects.
@@ -161,12 +158,9 @@ const CONFIG = {
   // Baked ambient occlusion in corners (cheap vertex-colour / decal approach, no post-processing)
   ao: {
     enabled: true,
-    wallAlpha: 0.55,      // darkness where barrier meets ground (0..1)
-    wallWidth: 2.4,       // how far the AO spreads from the barrier base (m)
-    wallFaceShade: 0.62,  // barrier colour multiplier at its foot (1 = no darkening)
     kerbAlpha: 0.3,       // darkness at kerb edges
     kerbWidth: 1.0,
-    objectOpacity: 0.55,  // extra AO ring under trees / cones / lamp posts / gantry pillars
+    objectOpacity: 0.55,  // extra AO ring under trees / cones / lamp posts
   },
   // Light haze: colour is shared with the sky so distant mountains melt into the horizon.
   fog: { color: 0x86c0f2, near: 70, far: 1000 },
@@ -350,7 +344,6 @@ const SURFACE_MAPS = (() => {
   return {
     asphalt: makeNormalMap({ octaves: [{ cells: 8, amp: 0.5 }, { cells: 32, amp: 0.3 }], grain: 0.5, strength: d.asphalt.strength, seed: 11 }),
     gravel: makeNormalMap({ octaves: [{ cells: 16, amp: 0.6 }, { cells: 64, amp: 0.7 }], grain: 0.5, strength: d.gravel.strength, seed: 22 }),
-    concrete: makeNormalMap({ octaves: [{ cells: 4, amp: 0.5 }, { cells: 16, amp: 0.25 }], grain: 0.25, strength: d.concrete.strength, seed: 33 }),
     grass: makeNormalMap({ octaves: [{ cells: 12, amp: 0.7 }, { cells: 48, amp: 0.5 }], grain: 0.3, strength: d.grass.strength, seed: 44 }),
   };
 })();
@@ -457,13 +450,13 @@ class Track {
   build() {
     const c = this.cfg, g = new THREE.Group(), D = CONFIG.surfaceDetail;
     const vc = { vertexColors: true, side: THREE.DoubleSide };
-    const matRoad = surfaceMaterial('asphalt', vc), matGravel = surfaceMaterial('gravel', vc), matWall = surfaceMaterial('concrete', vc);
+    const matRoad = surfaceMaterial('asphalt', vc), matGravel = surfaceMaterial('gravel', vc);
     const col = (hex) => new THREE.Color(hex);
     const [ASPH_A, ASPH_B, WHITE, RED, GRAVEL] = [col(0x3b3f47), col(0x434852), col(0xf4f4f4), col(0xd9342b), col(0xc2ad74)];
     const hw = c.halfWidth, kw = c.kerbWidth, wl = c.wallOffset;
     const road = { tile: D.asphalt.tile };
 
-    // Gravel run-off (between kerb and barrier) – visually marks the "off-road" zone
+    // Gravel run-off (between kerb and the track boundary) – visually marks the "off-road" zone
     for (const s of [-1, 1]) {
       g.add(this.strip(i => this.edge(i, s * (hw + kw), 0.03), i => this.edge(i, s * wl, 0.03), () => GRAVEL, matGravel, { tile: D.gravel.tile }));
     }
@@ -479,21 +472,10 @@ class Track {
     for (const s of [-1, 1]) {
       g.add(this.strip(i => this.edge(i, s * hw, 0.14), i => this.edge(i, s * (hw + kw), 0.14), i => (((i / 2) | 0) % 2 ? RED : WHITE), matRoad, road));
     }
-    // Barriers (inner face, top, outer face) – blue/white blocks
-    const [BLUE, BLUE_D] = [col(0x2f6fdc), col(0x1d4a9e)];
-    const wh = c.wallHeight, wt = c.wallThickness;
-    const wallOpt = { castShadow: true, tile: D.concrete.tile };
-    const AO = CONFIG.ao, f = AO.wallFaceShade; // wall faces get darker toward the ground
-    for (const s of [-1, 1]) {
-      const blk = i => (((i / 4) | 0) % 2 ? WHITE : BLUE);
-      const inL = s * wl, outL = s * (wl + wt);
-      g.add(this.strip(i => this.edge(i, inL, 0.0), i => this.edge(i, inL, wh), blk, matWall, { ...wallOpt, shadeA: f, shadeB: 1 }));
-      g.add(this.strip(i => this.edge(i, inL, wh), i => this.edge(i, outL, wh), blk, matWall, wallOpt));
-      g.add(this.strip(i => this.edge(i, outL, wh), i => this.edge(i, outL, 0.0), () => BLUE_D, matWall, { ...wallOpt, shadeA: 1, shadeB: f }));
-      if (AO.enabled) {
-        // Corner AO decals: wall base on gravel, wall base on grass, kerb/gravel seam, asphalt/kerb seam
-        g.add(this.aoStrip(inL - s * AO.wallWidth, 0, inL, AO.wallAlpha, 0.05));
-        g.add(this.aoStrip(outL, AO.wallAlpha, outL + s * AO.wallWidth, 0, 0.06));
+    // Corner AO decals at the kerb seams (no barriers: street-style open edges)
+    if (CONFIG.ao.enabled) {
+      const AO = CONFIG.ao;
+      for (const s of [-1, 1]) {
         g.add(this.aoStrip(s * (hw + kw), AO.kerbAlpha, s * (hw + kw + AO.kerbWidth), 0, 0.05));
         g.add(this.aoStrip(s * (hw - AO.kerbWidth * 0.5), 0, s * hw, AO.kerbAlpha * 0.6, 0.1));
       }
@@ -502,7 +484,7 @@ class Track {
     return g;
   }
 
-  /** Checkered line + start/finish gantry at sample 0. */
+  /** Checkered start/finish line painted on the road at sample 0. */
   buildStartLine() {
     const c = this.cfg, grp = new THREE.Group();
     const heading = Math.atan2(this.tx[0], this.tz[0]);
@@ -519,21 +501,6 @@ class Track {
       m.receiveShadow = true;
       grp.add(m);
     }
-    // Gantry: two pillars (outside the barrier) + beam + banner
-    const px = c.wallOffset + c.wallThickness + 1.2, h = 9;
-    const pillarMat = lambert(0x2b2f3a);
-    for (const s of [-1, 1]) {
-      const p = new THREE.Mesh(new THREE.BoxGeometry(1.1, h, 1.1), pillarMat);
-      p.position.set(s * px, h / 2, 0); p.castShadow = true; grp.add(p);
-      if (CONFIG.ao.enabled) { // AO where the pillar meets the ground
-        const ao = new THREE.Mesh(new THREE.PlaneGeometry(4.5, 4.5).rotateX(-Math.PI / 2), makeBlobMaterial(CONFIG.ao.objectOpacity));
-        ao.position.set(s * px, 0.06, 0); ao.renderOrder = 1; grp.add(ao);
-      }
-    }
-    const beam = new THREE.Mesh(new THREE.BoxGeometry(px * 2 + 1.1, 1.6, 1.2), lambert(0xd9342b));
-    beam.position.set(0, h, 0); beam.castShadow = true; grp.add(beam);
-    const stripe = new THREE.Mesh(new THREE.BoxGeometry(px * 2 + 1.2, 0.5, 1.3), lambert(0xffffff));
-    stripe.position.set(0, h, 0); grp.add(stripe);
     return grp;
   }
 }
@@ -599,12 +566,12 @@ function buildScenery(track) {
   trunks.castShadow = leaves.castShadow = true;
   g.add(trunks, leaves);
 
-  // --- Traffic cones + lamp pillars just outside the barriers (depth cues) ---
+  // --- Traffic cones + lamp pillars just outside the track boundary (depth cues) ---
   const coneGeo = new THREE.ConeGeometry(0.4, 1.0, 6); coneGeo.translate(0, 0.5, 0);
   const coneIdx = []; for (let i = 3; i < N; i += 10) coneIdx.push(i);
   const cones = new THREE.InstancedMesh(coneGeo, lambert(0xff7a1a), coneIdx.length * 2);
   coneIdx.forEach((i, k) => [-1, 1].forEach((s, m) => {
-    const off = wl + track.cfg.wallThickness + 1.6;
+    const off = wl + 1.6;
     dummy.position.set(track.x[i] - track.tz[i] * s * off, 0, track.z[i] + track.tx[i] * s * off);
     dummy.rotation.set(0, 0, 0); dummy.scale.setScalar(1); dummy.updateMatrix();
     cones.setMatrixAt(k * 2 + m, dummy.matrix);
@@ -619,7 +586,7 @@ function buildScenery(track) {
   const lamps = new THREE.InstancedMesh(lampGeo, new THREE.MeshBasicMaterial({ color: new THREE.Color(1.0, 0.9, 0.55).multiplyScalar(CONFIG.bloom.lamp) }), lampIdx.length);
   lamps.layers.enable(BLOOM_LAYER);
   lampIdx.forEach((i, k) => {
-    const s = k % 2 ? -1 : 1, off = wl + track.cfg.wallThickness + 3.2;
+    const s = k % 2 ? -1 : 1, off = wl + 3.2;
     dummy.position.set(track.x[i] - track.tz[i] * s * off, 0, track.z[i] + track.tx[i] * s * off);
     dummy.rotation.set(0, Math.atan2(track.tx[i], track.tz[i]), 0); dummy.updateMatrix();
     poles.setMatrixAt(k, dummy.matrix); lamps.setMatrixAt(k, dummy.matrix);
