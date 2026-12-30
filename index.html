@@ -150,6 +150,16 @@ const CONFIG = {
     blobOpacity: 0.4,     // contact shadow under trees / cones / lamp posts
     carBlobOpacity: 0.5,  // contact shadow under the car
   },
+  // Baked ambient occlusion in corners (cheap vertex-colour / decal approach, no post-processing)
+  ao: {
+    enabled: true,
+    wallAlpha: 0.55,      // darkness where barrier meets ground (0..1)
+    wallWidth: 2.4,       // how far the AO spreads from the barrier base (m)
+    wallFaceShade: 0.62,  // barrier colour multiplier at its foot (1 = no darkening)
+    kerbAlpha: 0.3,       // darkness at kerb edges
+    kerbWidth: 1.0,
+    objectOpacity: 0.55,  // extra AO ring under trees / cones / lamp posts / gantry pillars
+  },
   world: {
     treeCount: 230,
     shadows: true,
@@ -335,12 +345,13 @@ class Track {
    * `tile` = metres per texture repeat; UVs are world-scaled so detail density is
    * identical on every strip (u across the strip, v along the track).
    */
-  strip(A, B, colorAt, material, { include = null, castShadow = false, receiveShadow = true, tile = 5 } = {}) {
+  strip(A, B, colorAt, material, { include = null, castShadow = false, receiveShadow = true, tile = 5, shadeA = 1, shadeB = 1 } = {}) {
     const N = this.N, spacing = this.length / N, pos = [], col = [], uv = [];
+    const shade = [shadeA, shadeB, shadeA, shadeB, shadeB, shadeA]; // baked AO multiplier per vertex
     for (let i = 0; i < N; i++) {
       if (include && !include(i)) continue;
       const j = (i + 1) % N, a0 = A(i), b0 = B(i), a1 = A(j), b1 = B(j), c = colorAt(i);
-      for (const p of [a0, b0, a1, b0, b1, a1]) { pos.push(p.x, p.y, p.z); col.push(c.r, c.g, c.b); }
+      [a0, b0, a1, b0, b1, a1].forEach((p, k) => { pos.push(p.x, p.y, p.z); col.push(c.r * shade[k], c.g * shade[k], c.b * shade[k]); });
       const u = a0.distanceTo(b0) / tile, v0 = (i * spacing) / tile, v1 = ((i + 1) * spacing) / tile;
       uv.push(0, v0, u, v0, 0, v1, u, v0, u, v1, 0, v1); // same vertex order as `pos` above
     }
@@ -351,6 +362,28 @@ class Track {
     g.computeVertexNormals();
     const m = new THREE.Mesh(g, material);
     m.castShadow = castShadow; m.receiveShadow = receiveShadow;
+    return m;
+  }
+
+  /**
+   * Ambient-occlusion decal: a transparent black strip whose opacity fades from alphaA at
+   * lateral offset latA to alphaB at latB. Used where surfaces meet (wall base, kerb edge).
+   */
+  aoStrip(latA, alphaA, latB, alphaB, y) {
+    const N = this.N, pos = [], col = [];
+    const al = [alphaA, alphaB, alphaA, alphaB, alphaB, alphaA];
+    for (let i = 0; i < N; i++) {
+      const j = (i + 1) % N;
+      [this.edge(i, latA, y), this.edge(i, latB, y), this.edge(j, latA, y), this.edge(i, latB, y), this.edge(j, latB, y), this.edge(j, latA, y)]
+        .forEach((p, k) => { pos.push(p.x, p.y, p.z); col.push(0, 0, 0, al[k]); });
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    g.setAttribute('color', new THREE.Float32BufferAttribute(col, 4)); // RGBA vertex colour
+    const m = new THREE.Mesh(g, this.aoMaterial ??= new THREE.MeshBasicMaterial({
+      vertexColors: true, transparent: true, depthWrite: false, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
+    }));
+    m.renderOrder = 1;
     return m;
   }
 
@@ -384,12 +417,20 @@ class Track {
     const [BLUE, BLUE_D] = [col(0x2f6fdc), col(0x1d4a9e)];
     const wh = c.wallHeight, wt = c.wallThickness;
     const wallOpt = { castShadow: true, tile: D.concrete.tile };
+    const AO = CONFIG.ao, f = AO.wallFaceShade; // wall faces get darker toward the ground
     for (const s of [-1, 1]) {
       const blk = i => (((i / 4) | 0) % 2 ? WHITE : BLUE);
       const inL = s * wl, outL = s * (wl + wt);
-      g.add(this.strip(i => this.edge(i, inL, 0.0), i => this.edge(i, inL, wh), blk, matWall, wallOpt));
+      g.add(this.strip(i => this.edge(i, inL, 0.0), i => this.edge(i, inL, wh), blk, matWall, { ...wallOpt, shadeA: f, shadeB: 1 }));
       g.add(this.strip(i => this.edge(i, inL, wh), i => this.edge(i, outL, wh), blk, matWall, wallOpt));
-      g.add(this.strip(i => this.edge(i, outL, wh), i => this.edge(i, outL, 0.0), () => BLUE_D, matWall, wallOpt));
+      g.add(this.strip(i => this.edge(i, outL, wh), i => this.edge(i, outL, 0.0), () => BLUE_D, matWall, { ...wallOpt, shadeA: 1, shadeB: f }));
+      if (AO.enabled) {
+        // Corner AO decals: wall base on gravel, wall base on grass, kerb/gravel seam, asphalt/kerb seam
+        g.add(this.aoStrip(inL - s * AO.wallWidth, 0, inL, AO.wallAlpha, 0.05));
+        g.add(this.aoStrip(outL, AO.wallAlpha, outL + s * AO.wallWidth, 0, 0.06));
+        g.add(this.aoStrip(s * (hw + kw), AO.kerbAlpha, s * (hw + kw + AO.kerbWidth), 0, 0.05));
+        g.add(this.aoStrip(s * (hw - AO.kerbWidth * 0.5), 0, s * hw, AO.kerbAlpha * 0.6, 0.1));
+      }
     }
     g.add(this.buildStartLine());
     return g;
@@ -418,6 +459,10 @@ class Track {
     for (const s of [-1, 1]) {
       const p = new THREE.Mesh(new THREE.BoxGeometry(1.1, h, 1.1), pillarMat);
       p.position.set(s * px, h / 2, 0); p.castShadow = true; grp.add(p);
+      if (CONFIG.ao.enabled) { // AO where the pillar meets the ground
+        const ao = new THREE.Mesh(new THREE.PlaneGeometry(4.5, 4.5).rotateX(-Math.PI / 2), makeBlobMaterial(CONFIG.ao.objectOpacity));
+        ao.position.set(s * px, 0.06, 0); ao.renderOrder = 1; grp.add(ao);
+      }
     }
     const beam = new THREE.Mesh(new THREE.BoxGeometry(px * 2 + 1.1, 1.6, 1.2), lambert(0xd9342b));
     beam.position.set(0, h, 0); beam.castShadow = true; grp.add(beam);
@@ -523,6 +568,18 @@ function buildScenery(track) {
   });
   blobMesh.renderOrder = 1;
   g.add(blobMesh);
+
+  // Tight, darker AO ring right at the foot of each object (trunk / cone / pole) = contact corner
+  if (CONFIG.ao.enabled) {
+    const aoMesh = new THREE.InstancedMesh(new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2), makeBlobMaterial(CONFIG.ao.objectOpacity), blobs.length);
+    blobs.forEach(([x, z, d], k) => {
+      const r = Math.max(1.4, d * 0.4);
+      dummy.position.set(x, 0.055, z); dummy.scale.set(r, 1, r); dummy.updateMatrix();
+      aoMesh.setMatrixAt(k, dummy.matrix);
+    });
+    aoMesh.renderOrder = 1;
+    g.add(aoMesh);
+  }
 
   // --- Distant low-poly mountains ring ---
   const mtnMat = lambert(0x7d8fa8);
