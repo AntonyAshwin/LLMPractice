@@ -1,0 +1,722 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Low-Poly Racer – Three.js Starter</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #9fd3ff; font-family: "Consolas", "Menlo", monospace; }
+  canvas { display: block; }
+  /* ---------- HUD ---------- */
+  #hud { position: fixed; inset: 0; pointer-events: none; color: #fff; text-shadow: 0 2px 4px rgba(0,0,0,.65); user-select: none; }
+  #speedBox { position: absolute; right: 28px; bottom: 28px; text-align: right; }
+  #speed { font-size: 64px; font-weight: 700; line-height: 1; letter-spacing: -2px; }
+  #speedUnit { font-size: 16px; opacity: .85; }
+  #speedBar { width: 220px; height: 8px; margin: 8px 0 0 auto; background: rgba(0,0,0,.35); border-radius: 4px; overflow: hidden; }
+  #speedFill { height: 100%; width: 0%; background: linear-gradient(90deg, #4ade80, #facc15, #ef4444); }
+  #lapBox { position: absolute; left: 24px; top: 20px; font-size: 18px; line-height: 1.5; background: rgba(0,0,0,.28); padding: 10px 16px; border-radius: 8px; }
+  #lapBox b { font-size: 26px; }
+  #hints { position: absolute; left: 24px; bottom: 22px; font-size: 13px; line-height: 1.6; background: rgba(0,0,0,.28); padding: 8px 14px; border-radius: 8px; }
+  #hints kbd { background: rgba(255,255,255,.2); border-radius: 4px; padding: 1px 6px; margin: 0 1px; }
+  #warn { position: absolute; top: 18%; width: 100%; text-align: center; font-size: 34px; font-weight: 700; color: #ffb4a8; letter-spacing: 3px; }
+  #toast { position: absolute; top: 90px; width: 100%; text-align: center; font-size: 26px; font-weight: 700; color: #fde68a; opacity: 0; transition: opacity .4s; }
+</style>
+</head>
+<body>
+<div id="hud">
+  <div id="lapBox">
+    LAP <b id="lapNum">1</b><br />
+    TIME <span id="lapTime">0:00.000</span><br />
+    LAST <span id="lastLap">--:--.---</span><br />
+    BEST <span id="bestLap">--:--.---</span>
+  </div>
+  <div id="speedBox">
+    <div><span id="speed">0</span> <span id="speedUnit">km/h</span></div>
+    <div id="speedBar"><div id="speedFill"></div></div>
+  </div>
+  <div id="hints">
+    <kbd>W</kbd>/<kbd>↑</kbd> accelerate &nbsp; <kbd>S</kbd>/<kbd>↓</kbd> brake / reverse<br />
+    <kbd>A</kbd><kbd>D</kbd>/<kbd>←</kbd><kbd>→</kbd> steer &nbsp; <kbd>Space</kbd> handbrake (drift)<br />
+    <kbd>R</kbd> reset onto track
+  </div>
+  <div id="warn"></div>
+  <div id="toast"></div>
+</div>
+
+<!-- Three.js via CDN (ES module + import map). No external assets are loaded. -->
+<script type="importmap">
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js" } }
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+
+/* ==========================================================================
+ * ARCHITECTURE (short)
+ *  1. CONFIG ........ every tunable number lives here.
+ *  2. Track ......... closed Catmull-Rom spline -> N evenly spaced samples
+ *                     (position + tangent). Used for BOTH the visual meshes
+ *                     (road, kerbs, walls) and the physics queries, so what
+ *                     you see is exactly what you collide with.
+ *  3. Car model ..... Group of low-poly boxes/frustums/cylinders.
+ *  4. Physics ....... 2D (x,z) arcade model. World velocity is split into
+ *                     forward / lateral parts in the car's frame:
+ *                       forward : throttle, brake, rolling + quadratic drag
+ *                       lateral : exponential "grip" decay -> slide/drift
+ *                       yaw     : steering * speed-dependent factor
+ *                     Walls (lateral distance from centreline) keep the car
+ *                     inside; gravel/grass outside the kerbs slows it.
+ *  5. Camera ........ chase cam with lagged heading + position.
+ *  6. Loop .......... dt clamped, physics sub-stepped for stability.
+ * ========================================================================== */
+
+/* ============================== CONFIG =================================== */
+const CONFIG = {
+  car: {
+    maxSpeed: 62,            // units/s on tarmac (HUD shows x3.6 as "km/h")
+    acceleration: 28,        // units/s^2 from the engine
+    brakeDecel: 60,          // units/s^2 when braking
+    handbrakeDecel: 32,      // units/s^2 extra slowdown from handbrake
+    reverseAccel: 16,        // units/s^2 going backwards
+    reverseMaxSpeed: 16,     // units/s max reverse speed
+    rollingResistance: 1.3,  // constant decel (units/s^2)
+    halfWidth: 1.15,         // collision radius used against the walls
+  },
+  handling: {
+    turnSpeed: 2.15,         // max yaw rate (rad/s) at full lock
+    steerResponse: 5.5,      // how fast steering input ramps up (1/s)
+    steerReturn: 8.0,        // how fast the wheel recentres (1/s)
+    steerRampSpeed: 6,       // below this speed (u/s) steering is weaker (no spinning on the spot)
+    highSpeedSteerLoss: 0.55,// 0..1 how much steering is reduced at top speed
+    yawResponse: 12,         // smoothing of yaw rate (higher = snappier)
+    grip: 7.5,               // lateral velocity decay (1/s). Higher = on rails, lower = slidey
+    steerGripLoss: 0.38,     // grip lost when at full lock & full speed (drift feel)
+    slipThreshold: 9,        // lateral speed (u/s) after which tyres start sliding
+    slidingGripScale: 0.55,  // grip multiplier once fully sliding
+    handbrakeGrip: 1.4,      // grip while holding Space -> big drifts
+    handbrakeYawBoost: 1.35, // extra rotation when handbrake is held
+  },
+  surface: {
+    offRoadDrag: 1.7,        // extra linear drag on gravel/grass (1/s)
+    offRoadGripScale: 0.55,  // grip multiplier on gravel/grass
+    wallRestitution: 0.25,   // bounce off the barrier
+    wallScrub: 0.80,         // speed kept after a hard wall hit (1 = no loss)
+  },
+  camera: {
+    distance: 9.5,           // metres behind the car
+    height: 4.2,             // metres above the car
+    lookAhead: 9,            // look this far in front of the car
+    lookHeight: 1.2,
+    headingLag: 4.5,         // higher = camera swings behind faster (1/s)
+    positionLag: 9,          // higher = tighter follow (1/s)
+    lookLag: 14,
+    speedStretch: 3.5,       // extra distance at top speed
+    fovBase: 62,
+    fovBoost: 14,            // extra FOV at top speed
+  },
+  track: {
+    scale: 1.15,             // scales the whole layout
+    samples: 600,            // centreline resolution
+    halfWidth: 9,            // half road width
+    kerbWidth: 1.4,
+    wallOffset: 15,          // lateral distance of the barrier from centreline
+    wallHeight: 1.3,
+    wallThickness: 0.8,
+    // [x, z] control points of the closed loop, driven in this order.
+    // Start/finish line sits at the first point; the grid is just behind it.
+    points: [
+      [0,125],[110,125],[185,85],[205,20],[165,-35],[105,-45],[80,-70],[80,-145],
+      [50,-178],[-60,-165],[-125,-120],[-165,-50],[-155,30],[-105,90],
+    ],
+    checkpoints: [0.25, 0.5, 0.75], // fractions of the lap that must be passed in order
+  },
+  world: {
+    treeCount: 230,
+    shadows: true,
+    seed: 1337,
+  },
+  loop: {
+    maxDt: 0.05,             // clamp (s) so tab-switches don't explode physics
+    physicsStep: 1 / 120,    // max physics sub-step (s)
+  },
+  hud: { speedScale: 3.6 },  // world units/s -> km/h
+};
+
+/* ============================== HELPERS ================================== */
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+const approach = (v, target, delta) => (v < target ? Math.min(v + delta, target) : Math.max(v - delta, target));
+const smoothstep = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+const angleDiff = (a, b) => ((a - b + Math.PI) % (Math.PI * 2) + Math.PI * 2) % (Math.PI * 2) - Math.PI;
+function mulberry32(seed) { // tiny seeded RNG so scenery is identical every run
+  return () => { seed |= 0; seed = (seed + 0x6D2B79F5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+}
+const lambert = (color, extra = {}) => new THREE.MeshLambertMaterial({ color, flatShading: true, ...extra });
+const fmtTime = (t) => {
+  if (t == null) return '--:--.---';
+  const m = Math.floor(t / 60), s = t - m * 60;
+  return `${m}:${s.toFixed(3).padStart(6, '0')}`;
+};
+
+/* ============================ RENDERER / SCENE =========================== */
+const SKY = 0x9fd3ff;
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.shadowMap.enabled = CONFIG.world.shadows;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(SKY);
+scene.fog = new THREE.Fog(SKY, 220, 1100);
+
+const camera = new THREE.PerspectiveCamera(CONFIG.camera.fovBase, window.innerWidth / window.innerHeight, 0.5, 2500);
+
+// Lights: soft sky/ground fill + a sun that follows the car (keeps shadow map tight)
+scene.add(new THREE.HemisphereLight(0xcfe8ff, 0x4a6b3a, 1.6));
+const sun = new THREE.DirectionalLight(0xfff1d6, 2.4);
+sun.castShadow = CONFIG.world.shadows;
+sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left: -70, right: 70, top: 70, bottom: -70, near: 1, far: 320 });
+sun.shadow.bias = -0.0006;
+sun.shadow.normalBias = 0.05;
+scene.add(sun, sun.target);
+const SUN_OFFSET = new THREE.Vector3(70, 110, 45);
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+/* ================================ TRACK ================================== */
+class Track {
+  constructor(cfg) {
+    this.cfg = cfg;
+    const pts = cfg.points.map(([x, z]) => new THREE.Vector3(x * cfg.scale, 0, z * cfg.scale));
+    const curve = new THREE.CatmullRomCurve3(pts, true, 'centripetal');
+    const N = (this.N = cfg.samples);
+    const raw = curve.getSpacedPoints(N).slice(0, N); // evenly spaced, last==first dropped
+    this.x = new Float32Array(N); this.z = new Float32Array(N);
+    this.tx = new Float32Array(N); this.tz = new Float32Array(N);
+    for (let i = 0; i < N; i++) { this.x[i] = raw[i].x; this.z[i] = raw[i].z; }
+    for (let i = 0; i < N; i++) { // tangent = central difference (smooth, matches visuals)
+      const a = (i - 1 + N) % N, b = (i + 1) % N;
+      let dx = this.x[b] - this.x[a], dz = this.z[b] - this.z[a];
+      const l = Math.hypot(dx, dz) || 1;
+      this.tx[i] = dx / l; this.tz[i] = dz / l;
+    }
+    this.length = curve.getLength();
+    this.roadEdge = cfg.halfWidth + cfg.kerbWidth; // beyond this = gravel/grass (slow)
+    this.maxLat = cfg.wallOffset;                  // beyond this = wall
+    this.q = { i: 0, lat: 0, rx: 0, rz: 0 };       // reusable query result
+  }
+
+  /** Nearest centreline sample to (px,pz). Fast local search around `hint`, global fallback. */
+  nearest(px, pz, hint = -1) {
+    const { N, x, z, tx, tz, q } = this;
+    let best = -1, bestD = Infinity;
+    const test = (i) => { const dx = px - x[i], dz = pz - z[i], d = dx * dx + dz * dz; if (d < bestD) { bestD = d; best = i; } };
+    if (hint >= 0) {
+      for (let k = -40; k <= 40; k++) test((hint + k + N) % N);
+      if (bestD > 60 * 60) { best = -1; bestD = Infinity; } // lost it (after teleport) -> global
+    }
+    if (best < 0) for (let i = 0; i < N; i++) test(i);
+    q.i = best;
+    q.rx = -tz[best]; q.rz = tx[best];                   // right-hand normal (y up)
+    q.lat = (px - x[best]) * q.rx + (pz - z[best]) * q.rz; // + = right of centreline
+    return q;
+  }
+
+  /** Point on the ribbon at sample i, lateral offset `lat`, height y. */
+  edge(i, lat, y) { return new THREE.Vector3(this.x[i] - this.tz[i] * lat, y, this.z[i] + this.tx[i] * lat); }
+
+  /**
+   * Builds a flat-shaded, vertex-coloured strip following the track.
+   * A(i)/B(i) return the two edge points per sample, colorAt(i) -> THREE.Color.
+   */
+  strip(A, B, colorAt, material, { include = null, castShadow = false, receiveShadow = true } = {}) {
+    const N = this.N, pos = [], col = [];
+    for (let i = 0; i < N; i++) {
+      if (include && !include(i)) continue;
+      const j = (i + 1) % N, a0 = A(i), b0 = B(i), a1 = A(j), b1 = B(j), c = colorAt(i);
+      for (const p of [a0, b0, a1, b0, b1, a1]) { pos.push(p.x, p.y, p.z); col.push(c.r, c.g, c.b); }
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+    g.computeVertexNormals();
+    const m = new THREE.Mesh(g, material);
+    m.castShadow = castShadow; m.receiveShadow = receiveShadow;
+    return m;
+  }
+
+  /** Builds all visual track meshes into a Group. */
+  build() {
+    const c = this.cfg, g = new THREE.Group();
+    const mat = new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true, side: THREE.DoubleSide });
+    const col = (hex) => new THREE.Color(hex);
+    const [ASPH_A, ASPH_B, WHITE, RED, GRAVEL] = [col(0x3b3f47), col(0x434852), col(0xf4f4f4), col(0xd9342b), col(0xc2ad74)];
+    const hw = c.halfWidth, kw = c.kerbWidth, wl = c.wallOffset;
+
+    // Gravel run-off (between kerb and barrier) – visually marks the "off-road" zone
+    for (const s of [-1, 1]) {
+      g.add(this.strip(i => this.edge(i, s * (hw + kw), 0.03), i => this.edge(i, s * wl, 0.03), () => GRAVEL, mat));
+    }
+    // Asphalt (slightly alternating tone per 4 samples gives a sense of speed)
+    g.add(this.strip(i => this.edge(i, -hw, 0.08), i => this.edge(i, hw, 0.08), i => (((i / 4) | 0) % 2 ? ASPH_A : ASPH_B), mat));
+    // Dashed centre line
+    g.add(this.strip(i => this.edge(i, -0.22, 0.12), i => this.edge(i, 0.22, 0.12), () => WHITE, mat, { include: i => ((i / 3) | 0) % 2 === 0 }));
+    // Solid edge lines
+    for (const s of [-1, 1]) {
+      g.add(this.strip(i => this.edge(i, s * (hw - 0.9), 0.12), i => this.edge(i, s * (hw - 0.5), 0.12), () => WHITE, mat));
+    }
+    // Red/white kerbs
+    for (const s of [-1, 1]) {
+      g.add(this.strip(i => this.edge(i, s * hw, 0.14), i => this.edge(i, s * (hw + kw), 0.14), i => (((i / 2) | 0) % 2 ? RED : WHITE), mat));
+    }
+    // Barriers (inner face, top, outer face) – blue/white blocks
+    const [BLUE, BLUE_D] = [col(0x2f6fdc), col(0x1d4a9e)];
+    const wh = c.wallHeight, wt = c.wallThickness;
+    for (const s of [-1, 1]) {
+      const blk = i => (((i / 4) | 0) % 2 ? WHITE : BLUE);
+      const inL = s * wl, outL = s * (wl + wt);
+      g.add(this.strip(i => this.edge(i, inL, 0.0), i => this.edge(i, inL, wh), blk, mat, { castShadow: true }));
+      g.add(this.strip(i => this.edge(i, inL, wh), i => this.edge(i, outL, wh), blk, mat, { castShadow: true }));
+      g.add(this.strip(i => this.edge(i, outL, wh), i => this.edge(i, outL, 0.0), () => BLUE_D, mat, { castShadow: true }));
+    }
+    g.add(this.buildStartLine());
+    return g;
+  }
+
+  /** Checkered line + start/finish gantry at sample 0. */
+  buildStartLine() {
+    const c = this.cfg, grp = new THREE.Group();
+    const heading = Math.atan2(this.tx[0], this.tz[0]);
+    grp.position.set(this.x[0], 0, this.z[0]);
+    grp.rotation.y = heading; // local +Z = track direction, local +X = car's left
+
+    const cols = 10, rows = 2, w = (c.halfWidth * 2) / cols, d = 1.1;
+    const white = lambert(0xffffff), black = lambert(0x16181d);
+    const planeGeo = new THREE.PlaneGeometry(w, d);
+    for (let ix = 0; ix < cols; ix++) for (let iz = 0; iz < rows; iz++) {
+      const m = new THREE.Mesh(planeGeo, (ix + iz) % 2 ? white : black);
+      m.rotation.x = -Math.PI / 2;
+      m.position.set(-c.halfWidth + w * (ix + 0.5), 0.16, (iz - 0.5) * d);
+      m.receiveShadow = true;
+      grp.add(m);
+    }
+    // Gantry: two pillars (outside the barrier) + beam + banner
+    const px = c.wallOffset + c.wallThickness + 1.2, h = 9;
+    const pillarMat = lambert(0x2b2f3a);
+    for (const s of [-1, 1]) {
+      const p = new THREE.Mesh(new THREE.BoxGeometry(1.1, h, 1.1), pillarMat);
+      p.position.set(s * px, h / 2, 0); p.castShadow = true; grp.add(p);
+    }
+    const beam = new THREE.Mesh(new THREE.BoxGeometry(px * 2 + 1.1, 1.6, 1.2), lambert(0xd9342b));
+    beam.position.set(0, h, 0); beam.castShadow = true; grp.add(beam);
+    const stripe = new THREE.Mesh(new THREE.BoxGeometry(px * 2 + 1.2, 0.5, 1.3), lambert(0xffffff));
+    stripe.position.set(0, h, 0); grp.add(stripe);
+    return grp;
+  }
+}
+
+/* ============================== SCENERY ================================== */
+function buildScenery(track) {
+  const rand = mulberry32(CONFIG.world.seed);
+  const g = new THREE.Group();
+  const N = track.N, wl = track.cfg.wallOffset;
+
+  // Ground (huge plane) – polygonOffset keeps it behind the track strips
+  const ground = new THREE.Mesh(
+    new THREE.PlaneGeometry(4000, 4000),
+    lambert(0x4e9a4a, { polygonOffset: true, polygonOffsetFactor: 2, polygonOffsetUnits: 2 })
+  );
+  ground.rotation.x = -Math.PI / 2;
+  ground.receiveShadow = true;
+  g.add(ground);
+
+  // Distance from a point to the centreline (coarse but fine for placement)
+  const distToTrack = (px, pz) => {
+    let m = Infinity;
+    for (let i = 0; i < N; i += 2) { const dx = px - track.x[i], dz = pz - track.z[i], d = dx * dx + dz * dz; if (d < m) m = d; }
+    return Math.sqrt(m);
+  };
+
+  // --- Trees (instanced: 1 trunk mesh + 1 foliage mesh for ALL trees) ---
+  const trees = [];
+  let guard = 0;
+  while (trees.length < CONFIG.world.treeCount && guard++ < 5000) {
+    let x, z;
+    if (rand() < 0.7) { // near the track so there's something to whoosh past
+      const i = (rand() * N) | 0, side = rand() < 0.5 ? -1 : 1, off = wl + 6 + rand() * 45;
+      x = track.x[i] - track.tz[i] * side * off; z = track.z[i] + track.tx[i] * side * off;
+    } else {            // scattered further out
+      x = (rand() - 0.5) * 900; z = (rand() - 0.5) * 800;
+    }
+    if (distToTrack(x, z) < wl + 5) continue;
+    trees.push({ x, z, s: 0.8 + rand() * 0.9, shade: rand(), rot: rand() * Math.PI });
+  }
+  const trunkGeo = new THREE.CylinderGeometry(0.3, 0.45, 2.2, 5); trunkGeo.translate(0, 1.1, 0);
+  const leafGeo = new THREE.ConeGeometry(2.3, 4.2, 6); leafGeo.translate(0, 2.1, 0);
+  const trunks = new THREE.InstancedMesh(trunkGeo, lambert(0x6b4a2b), trees.length);
+  const leaves = new THREE.InstancedMesh(leafGeo, lambert(0xffffff), trees.length * 2);
+  const dummy = new THREE.Object3D(), tmpC = new THREE.Color();
+  trees.forEach((t, k) => {
+    dummy.position.set(t.x, 0, t.z); dummy.rotation.set(0, t.rot, 0); dummy.scale.setScalar(t.s); dummy.updateMatrix();
+    trunks.setMatrixAt(k, dummy.matrix);
+    for (let l = 0; l < 2; l++) { // two stacked cones per tree
+      dummy.position.set(t.x, (1.7 + l * 2.1) * t.s, t.z);
+      dummy.scale.setScalar(t.s * (1 - l * 0.35)); dummy.updateMatrix();
+      leaves.setMatrixAt(k * 2 + l, dummy.matrix);
+      leaves.setColorAt(k * 2 + l, tmpC.setHSL(0.30 + t.shade * 0.06, 0.55, 0.26 + t.shade * 0.12 + l * 0.04));
+    }
+  });
+  trunks.castShadow = leaves.castShadow = true;
+  g.add(trunks, leaves);
+
+  // --- Traffic cones + lamp pillars just outside the barriers (depth cues) ---
+  const coneGeo = new THREE.ConeGeometry(0.4, 1.0, 6); coneGeo.translate(0, 0.5, 0);
+  const coneIdx = []; for (let i = 3; i < N; i += 10) coneIdx.push(i);
+  const cones = new THREE.InstancedMesh(coneGeo, lambert(0xff7a1a), coneIdx.length * 2);
+  coneIdx.forEach((i, k) => [-1, 1].forEach((s, m) => {
+    const off = wl + track.cfg.wallThickness + 1.6;
+    dummy.position.set(track.x[i] - track.tz[i] * s * off, 0, track.z[i] + track.tx[i] * s * off);
+    dummy.rotation.set(0, 0, 0); dummy.scale.setScalar(1); dummy.updateMatrix();
+    cones.setMatrixAt(k * 2 + m, dummy.matrix);
+  }));
+  cones.castShadow = true; g.add(cones);
+
+  const poleGeo = new THREE.CylinderGeometry(0.22, 0.3, 7, 6); poleGeo.translate(0, 3.5, 0);
+  const lampGeo = new THREE.BoxGeometry(1.5, 0.35, 0.8); lampGeo.translate(0, 7.1, 0);
+  const lampIdx = []; for (let i = 15; i < N; i += 30) lampIdx.push(i);
+  const poles = new THREE.InstancedMesh(poleGeo, lambert(0x8d93a0), lampIdx.length);
+  const lamps = new THREE.InstancedMesh(lampGeo, new THREE.MeshBasicMaterial({ color: 0xfff3b0 }), lampIdx.length);
+  lampIdx.forEach((i, k) => {
+    const s = k % 2 ? -1 : 1, off = wl + track.cfg.wallThickness + 3.2;
+    dummy.position.set(track.x[i] - track.tz[i] * s * off, 0, track.z[i] + track.tx[i] * s * off);
+    dummy.rotation.set(0, Math.atan2(track.tx[i], track.tz[i]), 0); dummy.updateMatrix();
+    poles.setMatrixAt(k, dummy.matrix); lamps.setMatrixAt(k, dummy.matrix);
+  });
+  poles.castShadow = true; g.add(poles, lamps);
+
+  // --- Distant low-poly mountains ring ---
+  const mtnMat = lambert(0x7d8fa8);
+  for (let k = 0; k < 18; k++) {
+    const a = (k / 18) * Math.PI * 2 + rand() * 0.2, r = 650 + rand() * 250, h = 90 + rand() * 120;
+    const m = new THREE.Mesh(new THREE.ConeGeometry(70 + rand() * 80, h, 5 + ((rand() * 2) | 0)), mtnMat);
+    m.position.set(Math.cos(a) * r, h / 2 - 2, Math.sin(a) * r);
+    m.rotation.y = rand() * Math.PI;
+    g.add(m);
+  }
+  return g;
+}
+
+/* ============================== CAR MODEL ================================ */
+function buildCarModel() {
+  const root = new THREE.Group();   // positioned / yawed by physics
+  const body = new THREE.Group();   // visual roll + pitch only
+  root.add(body);
+
+  const paint = lambert(0xe23a2e), dark = lambert(0x1d2026), glass = lambert(0x243a52), white = lambert(0xf2f2f2);
+  const add = (geo, mat, x, y, z, parent = body) => {
+    const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); m.castShadow = true; parent.add(m); return m;
+  };
+
+  // Chassis (long box) + dark underbody/splitter
+  add(new THREE.BoxGeometry(1.9, 0.5, 4.3), paint, 0, 0.62, 0);
+  add(new THREE.BoxGeometry(2.0, 0.18, 4.4), dark, 0, 0.36, 0);
+  add(new THREE.BoxGeometry(1.7, 0.1, 0.5), dark, 0, 0.36, 2.35);
+
+  // Cabin: 4-sided cone frustum scaled into a trapezoid, slightly back of centre
+  const cabGeo = new THREE.CylinderGeometry(0.62, 0.85, 0.6, 4); cabGeo.rotateY(Math.PI / 4); cabGeo.scale(1.35, 1, 1.75);
+  add(cabGeo, glass, 0, 1.17, -0.35);
+  add(new THREE.BoxGeometry(1.15, 0.07, 1.45), paint, 0, 1.49, -0.35); // roof panel
+
+  // Racing stripe on the hood (helps read heading)
+  add(new THREE.BoxGeometry(0.36, 0.04, 1.45), white, 0, 0.89, 1.4);
+
+  // Rear spoiler (two posts + wing)
+  add(new THREE.BoxGeometry(0.1, 0.35, 0.3), dark, -0.65, 1.0, -1.95);
+  add(new THREE.BoxGeometry(0.1, 0.35, 0.3), dark, 0.65, 1.0, -1.95);
+  add(new THREE.BoxGeometry(2.0, 0.08, 0.55), dark, 0, 1.2, -2.0);
+
+  // Lights – emissive-looking basic materials (not affected by scene light)
+  const headMat = new THREE.MeshBasicMaterial({ color: 0xfff6c8 });
+  const tailMat = new THREE.MeshBasicMaterial({ color: 0x7a0f10 }); // dim; brightens when braking
+  for (const s of [-1, 1]) {
+    add(new THREE.BoxGeometry(0.45, 0.2, 0.1), headMat, s * 0.62, 0.7, 2.17);
+    add(new THREE.BoxGeometry(0.5, 0.18, 0.1), tailMat, s * 0.6, 0.7, -2.17);
+  }
+
+  // Wheels: steer pivot (yaw) -> wheel (spin). Cylinder axis rotated onto X.
+  const wheelR = 0.44, wheelW = 0.38;
+  const tyreGeo = new THREE.CylinderGeometry(wheelR, wheelR, wheelW, 8); tyreGeo.rotateZ(Math.PI / 2);
+  const hubGeo = new THREE.BoxGeometry(wheelW + 0.06, 0.16, wheelR * 1.5); // visible spin marker
+  const tyreMat = lambert(0x15171b), hubMat = lambert(0xb8bcc6);
+  const wheels = [], frontPivots = [];
+  for (const [sx, sz, front] of [[-1, 1.4, true], [1, 1.4, true], [-1, -1.4, false], [1, -1.4, false]]) {
+    const pivot = new THREE.Group(); pivot.position.set(sx * 1.0, wheelR, sz); body.add(pivot);
+    const spin = new THREE.Group(); pivot.add(spin);
+    const tyre = new THREE.Mesh(tyreGeo, tyreMat); tyre.castShadow = true; spin.add(tyre);
+    spin.add(new THREE.Mesh(hubGeo, hubMat));
+    wheels.push(spin);
+    if (front) frontPivots.push(pivot);
+  }
+  return { root, body, wheels, frontPivots, tailMat, wheelR };
+}
+
+/* ============================ GAME STATE / SETUP ========================= */
+const track = new Track(CONFIG.track);
+scene.add(buildScenery(track));
+scene.add(track.build());
+
+const carModel = buildCarModel();
+scene.add(carModel.root);
+
+const car = {
+  x: 0, z: 0, heading: 0, vx: 0, vz: 0,
+  steer: 0, yawRate: 0, spin: 0, roll: 0, pitch: 0,
+  idx: 0, lat: 0, onRoad: true, vF: 0, vR: 0,
+};
+const lap = { number: 1, time: 0, last: null, best: null, running: false, checkpoint: 0, lastP: 0 };
+
+/** Put car on the centreline at sample i, facing along the track, standing still. */
+function placeCar(i, lateral = 0) {
+  const t = track;
+  car.x = t.x[i] - t.tz[i] * lateral; car.z = t.z[i] + t.tx[i] * lateral;
+  car.heading = Math.atan2(t.tx[i], t.tz[i]);
+  car.vx = car.vz = 0; car.steer = car.yawRate = 0; car.roll = car.pitch = 0;
+  car.idx = i; car.lat = lateral; car.onRoad = true;
+  lap.lastP = i / t.N;
+}
+placeCar(track.N - 8); // grid slot just behind the start line
+
+/* ================================ INPUT ================================== */
+const keys = new Set();
+const GAME_KEYS = new Set(['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space', 'KeyR']);
+window.addEventListener('keydown', (e) => {
+  if (GAME_KEYS.has(e.code)) e.preventDefault();
+  if (e.code === 'KeyR' && !e.repeat) resetCar();
+  keys.add(e.code);
+});
+window.addEventListener('keyup', (e) => keys.delete(e.code));
+window.addEventListener('blur', () => keys.clear());
+
+function readInput() {
+  const left = keys.has('KeyA') || keys.has('ArrowLeft'), right = keys.has('KeyD') || keys.has('ArrowRight');
+  return {
+    throttle: keys.has('KeyW') || keys.has('ArrowUp'),
+    brake: keys.has('KeyS') || keys.has('ArrowDown'),
+    handbrake: keys.has('Space'),
+    steer: (left ? 1 : 0) - (right ? 1 : 0), // +1 = left (heading increases)
+  };
+}
+
+/* ================================ PHYSICS ================================ */
+function resetCar() {
+  const q = track.nearest(car.x, car.z, -1);
+  placeCar(q.i, 0);
+  snapCamera();
+  toast('RESET');
+}
+
+function stepCar(dt, input) {
+  const C = CONFIG.car, H = CONFIG.handling, S = CONFIG.surface;
+
+  // --- 1. Basis vectors (car frame): forward f, right r (x,z plane) ---
+  let fx = Math.sin(car.heading), fz = Math.cos(car.heading);
+  let rx = -fz, rz = fx;
+  let vF = car.vx * fx + car.vz * fz;
+  let vR = car.vx * rx + car.vz * rz;
+  const speedAbs = Math.abs(vF);
+  const speedNorm = clamp(speedAbs / C.maxSpeed, 0, 1);
+  const prevVF = vF;
+
+  // --- 2. Longitudinal forces: throttle / brake / reverse ---
+  if (input.throttle) {
+    if (vF < -0.5) vF += C.brakeDecel * dt;        // rolling backwards: brake first
+    else vF += C.acceleration * dt;
+  }
+  if (input.brake) {
+    if (vF > 0.5) vF -= C.brakeDecel * dt;         // moving forward: brake
+    else vF -= C.reverseAccel * dt;                // (nearly) stopped: reverse
+  }
+  if (input.handbrake) vF = approach(vF, 0, C.handbrakeDecel * dt);
+
+  // Rolling resistance + quadratic drag. dragK is derived so terminal speed == maxSpeed.
+  const dragK = (C.acceleration - C.rollingResistance) / (C.maxSpeed * C.maxSpeed);
+  const resist = (C.rollingResistance + dragK * vF * vF) * dt;
+  vF = Math.abs(vF) <= resist ? 0 : vF - Math.sign(vF) * resist;
+  if (!car.onRoad) vF -= vF * Math.min(1, S.offRoadDrag * dt); // gravel / grass
+  vF = clamp(vF, -C.reverseMaxSpeed, C.maxSpeed);
+
+  // --- 3. Steering -> yaw rate (reduced at very low and very high speed) ---
+  car.steer = approach(car.steer, input.steer, (input.steer !== 0 ? H.steerResponse : H.steerReturn) * dt);
+  const dir = vF >= -0.05 ? 1 : -1; // steering reverses when going backwards
+  const lowSpeed = clamp(speedAbs / H.steerRampSpeed, 0, 1);
+  const highSpeed = 1 - H.highSpeedSteerLoss * speedNorm;
+  let yawTarget = car.steer * H.turnSpeed * lowSpeed * highSpeed * dir;
+  if (input.handbrake) yawTarget *= H.handbrakeYawBoost;
+  car.yawRate += (yawTarget - car.yawRate) * (1 - Math.exp(-H.yawResponse * dt));
+
+  // Rebuild world velocity from the *old* basis (forces applied), then rotate the car.
+  let vx = fx * vF + rx * vR, vz = fz * vF + rz * vR;
+  car.heading += car.yawRate * dt;
+
+  // --- 4. Lateral grip in the *new* basis: velocity that isn't along the nose decays ---
+  fx = Math.sin(car.heading); fz = Math.cos(car.heading); rx = -fz; rz = fx;
+  vF = vx * fx + vz * fz;
+  vR = vx * rx + vz * rz;
+
+  let grip = H.grip * (1 - H.steerGripLoss * Math.abs(car.steer) * speedNorm); // hard turning at speed -> looser
+  grip *= 1 - (1 - H.slidingGripScale) * smoothstep(H.slipThreshold, H.slipThreshold * 2, Math.abs(vR)); // already sliding -> looser
+  if (!car.onRoad) grip *= S.offRoadGripScale;
+  if (input.handbrake) grip = H.handbrakeGrip;
+  vR *= Math.exp(-grip * dt);
+
+  car.vx = fx * vF + rx * vR; car.vz = fz * vF + rz * vR;
+  car.vF = vF; car.vR = vR;
+
+  // --- 5. Integrate position ---
+  car.x += car.vx * dt; car.z += car.vz * dt;
+
+  // --- 6. Track boundary: surface type + wall collision ---
+  const q = track.nearest(car.x, car.z, car.idx);
+  car.idx = q.i; car.lat = q.lat;
+  car.onRoad = Math.abs(q.lat) <= track.roadEdge;
+
+  const limit = track.maxLat - C.halfWidth;
+  if (Math.abs(q.lat) > limit) {
+    const s = Math.sign(q.lat), push = Math.abs(q.lat) - limit;
+    car.x -= q.rx * s * push; car.z -= q.rz * s * push;       // pull back inside
+    const nx = q.rx * s, nz = q.rz * s;                        // outward wall normal
+    const vn = car.vx * nx + car.vz * nz;
+    if (vn > 0) {                                              // moving into the wall
+      car.vx -= nx * vn * (1 + S.wallRestitution);
+      car.vz -= nz * vn * (1 + S.wallRestitution);
+      const hit = clamp(vn / 20, 0, 1);                        // harder hit = more scrub
+      const k = 1 - (1 - S.wallScrub) * hit;
+      car.vx *= k; car.vz *= k;
+      car.yawRate *= 0.6;
+    }
+  }
+
+  // --- 7. Visual-only state (wheel spin, body roll/pitch, brake light) ---
+  const accelF = dt > 0 ? (car.vF - prevVF) / dt : 0;
+  const rollT = clamp(car.yawRate * car.vF * 0.0024, -0.12, 0.12);
+  const pitchT = clamp(-accelF * 0.0035, -0.07, 0.07);
+  const sm = 1 - Math.exp(-8 * dt);
+  car.roll += (rollT - car.roll) * sm;
+  car.pitch += (pitchT - car.pitch) * sm;
+  car.spin += (car.vF / carModel.wheelR) * dt;
+  car.braking = input.brake && vF > 0.5 || input.handbrake || (input.throttle && vF < -0.5);
+}
+
+/** Lap counting with ordered checkpoints (prevents cheating by reversing over the line). */
+function updateLaps(dt) {
+  const p = car.idx / track.N;
+  const cps = CONFIG.track.checkpoints;
+  if (!lap.running && Math.hypot(car.vx, car.vz) > 1) lap.running = true;
+  if (lap.running) lap.time += dt;
+
+  if (lap.checkpoint < cps.length) {
+    const target = cps[lap.checkpoint];
+    if (p >= target && p < target + 0.15) lap.checkpoint++;
+  }
+  if (lap.lastP > 0.85 && p < 0.15 && lap.checkpoint >= cps.length) { // forward across the line, all checkpoints hit
+    lap.last = lap.time;
+    if (lap.best == null || lap.time < lap.best) { lap.best = lap.time; toast('NEW BEST ' + fmtTime(lap.time)); }
+    else toast('LAP ' + fmtTime(lap.time));
+    lap.number++; lap.time = 0; lap.checkpoint = 0;
+  }
+  lap.lastP = p;
+}
+
+/* ================================ CAMERA ================================= */
+let camHeading = car.heading;
+const camLook = new THREE.Vector3();
+const _v = new THREE.Vector3();
+
+function desiredCamera(out, heading, speedNorm) {
+  const cc = CONFIG.camera, d = cc.distance + cc.speedStretch * speedNorm;
+  return out.set(car.x - Math.sin(heading) * d, cc.height, car.z - Math.cos(heading) * d);
+}
+function lookTarget(out) {
+  const cc = CONFIG.camera;
+  return out.set(car.x + Math.sin(car.heading) * cc.lookAhead, cc.lookHeight, car.z + Math.cos(car.heading) * cc.lookAhead);
+}
+function snapCamera() {
+  camHeading = car.heading;
+  desiredCamera(camera.position, camHeading, 0);
+  lookTarget(camLook);
+  camera.lookAt(camLook);
+}
+function updateCamera(dt) {
+  const cc = CONFIG.camera;
+  const speedNorm = clamp(Math.hypot(car.vx, car.vz) / CONFIG.car.maxSpeed, 0, 1);
+  camHeading += angleDiff(car.heading, camHeading) * (1 - Math.exp(-cc.headingLag * dt)); // lagged swing-behind
+  camera.position.lerp(desiredCamera(_v, camHeading, speedNorm), 1 - Math.exp(-cc.positionLag * dt));
+  camLook.lerp(lookTarget(_v), 1 - Math.exp(-cc.lookLag * dt));
+  camera.lookAt(camLook);
+  const fov = cc.fovBase + cc.fovBoost * speedNorm * speedNorm;
+  if (Math.abs(camera.fov - fov) > 0.01) { camera.fov += (fov - camera.fov) * (1 - Math.exp(-4 * dt)); camera.updateProjectionMatrix(); }
+}
+
+/* ============================== RENDER SYNC / HUD ======================== */
+function syncCarMesh() {
+  const m = carModel;
+  m.root.position.set(car.x, 0.08, car.z); // sits on the tarmac surface
+  m.root.rotation.y = car.heading;
+  m.body.rotation.set(car.pitch, 0, car.roll);
+  for (const w of m.wheels) w.rotation.x = car.spin;
+  for (const p of m.frontPivots) p.rotation.y = car.steer * 0.5; // visual lock ~29deg; +steer = left
+  m.tailMat.color.setHex(car.braking ? 0xff2a2a : 0x7a0f10);
+  // Sun (and its shadow frustum) follows the car
+  sun.position.copy(SUN_OFFSET).add(_v.set(car.x, 0, car.z));
+  sun.target.position.set(car.x, 0, car.z);
+}
+
+const $ = (id) => document.getElementById(id);
+const hud = { speed: $('speed'), fill: $('speedFill'), lapNum: $('lapNum'), lapTime: $('lapTime'), last: $('lastLap'), best: $('bestLap'), warn: $('warn'), toast: $('toast') };
+let toastTimer = 0;
+function toast(msg) { hud.toast.textContent = msg; hud.toast.style.opacity = 1; clearTimeout(toastTimer); toastTimer = setTimeout(() => (hud.toast.style.opacity = 0), 2200); }
+
+function updateHud() {
+  const sp = Math.hypot(car.vx, car.vz);
+  hud.speed.textContent = Math.round(sp * CONFIG.hud.speedScale);
+  hud.fill.style.width = clamp(sp / CONFIG.car.maxSpeed, 0, 1) * 100 + '%';
+  hud.lapNum.textContent = lap.number;
+  hud.lapTime.textContent = fmtTime(lap.time);
+  hud.last.textContent = fmtTime(lap.last);
+  hud.best.textContent = fmtTime(lap.best);
+  // Wrong way: moving fast against the track direction
+  const i = car.idx, along = car.vx * track.tx[i] + car.vz * track.tz[i];
+  hud.warn.textContent = along < -6 ? 'WRONG WAY' : (!car.onRoad && sp > 8 ? 'OFF ROAD' : '');
+}
+
+/* ================================== LOOP ================================= */
+snapCamera();
+let last = performance.now();
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = Math.min((now - last) / 1000, CONFIG.loop.maxDt); // clamped delta time
+  last = now;
+  if (dt <= 0) return;
+
+  // Sub-step physics so high speeds / low frame rates can't tunnel through walls
+  const steps = Math.max(1, Math.ceil(dt / CONFIG.loop.physicsStep)), h = dt / steps;
+  const input = readInput();
+  for (let k = 0; k < steps; k++) stepCar(h, input);
+
+  updateLaps(dt);
+  syncCarMesh();
+  updateCamera(dt);
+  updateHud();
+  renderer.render(scene, camera);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
