@@ -1,0 +1,123 @@
+# Prompts
+
+Every prompt sent so far while building the low-poly racing game ([index.html](index.html)), in order, with the commit that contains its result. Prompts are quoted verbatim, typos included.
+
+| # | Prompt (short) | Commit |
+|---|----------------|--------|
+| 1 | Starter: low-poly Three.js racer, no external assets | `dcc4fde` |
+| 2 | Normal map for surface detail | `58bb56a` |
+| 3 | Soft shadows to ground objects | `b9deef7` |
+| 4 | Ambient occlusion in corners | `3993a73` |
+| 5 | Volumetric light through light fog | `4e4d7e2` |
+| 6 | Bloom on emissive surfaces only | `8f23d98` |
+| 7 | ACES tone mapping, balance exposure, run smoothly | `be2b8e9` |
+| 8 | Remove blue/white barricades and starting gate | `c504ac1` |
+| 9 | Dense forest on both sides, culling, light trees | _not committed yet_ |
+| 10 | Fill prompts.md with all prompts and commit hashes | _not committed yet_ |
+
+---
+
+## 1. Starter game
+
+**Commit:** `dcc4fdebc40e8c3efdc1b014dac9074bb7f14b85` (`dcc4fde`) — "sonnet5.5/0.65"
+
+````text
+I am building a 3D low-poly car racing game starter using Three.js with NO external assets (no external .glb/.gltf models, textures, or audio files). Everything must be created procedurally using Three.js geometries and materials.
+
+Think step by step first, briefly outlining your architecture and physics approach, then provide complete, runnable starter code (a single self-contained HTML file using ES modules / Three.js via CDN so I can open or serve it easily and see it work right away).
+
+Requirements for the starter:
+1. Low-Poly Car (Polygons Only):
+   - Build a recognizable car out of basic/low-poly geometries (chassis/body, cabin, wheels that spin and steer on the front axle, headlights/taillights).
+   - Use flat-shaded or crisp low-poly materials with distinct colors so orientation and turning are easy to read.
+
+2. Racing Track & Environment:
+   - Create a closed circuit/loop track with straights and turns, clear lane/edge markers or barriers/kerbs, and simple low-poly surroundings (ground plane, low-poly trees/cones/pillars along the outside) for depth perception.
+
+3. Arcade/Sim-Lite Car Physics:
+   - Controls: W/Up to accelerate, S/Down or Space to brake/reverse, A/Left and D/Right to steer, and R to reset the car cleanly onto the track if stuck.
+   - Include forward velocity, drag/rolling resistance, steering responsiveness tied to speed, and basic lateral grip/drift feel so corners feel fun rather than robotic.
+   - Keep track boundaries or collision/off-road slowdown working reliably so the car cannot just clip infinitely into empty void.
+
+4. Camera & Minimal HUD:
+   - Smooth third-person chase camera behind and slightly above the car that looks ahead of the vehicle.
+   - Lightweight on-screen HUD showing current speed, lap counter / lap time, and control hints.
+
+5. Clean Structure & Tunable Constants:
+   - Put key tuning values (max speed, acceleration, turn speed, grip, camera lag) in a clearly labeled config object at the top so I can easily experiment.
+   - Use a delta-time game loop (`dt` clamped) so movement is consistent across frame rates.
+
+Keep the code clean, well-commented, and free of placeholders or missing imports.
+````
+
+## 2. Normal map
+
+**Commit:** `58bb56a5d6fe87af69bb8e314b14a0d149c1e6ba` (`58bb56a`) — "normal maps for surface detail/0.84"
+
+```text
+Normal the map for surface detail
+```
+
+## 3. Soft shadows
+
+**Commit:** `b9deef73dd876f9828ee0094430bec6bb45e21bc` (`b9deef7`) — "soft shadows to ground object/1.01"
+
+```text
+Soft shadows to ground objects
+```
+
+## 4. Ambient occlusion
+
+**Commit:** `3993a73bd20a2ad2b1479e362b07e64b63f6293d` (`3993a73`) — "ambient occlusion/1.17"
+
+```text
+ambient occlusion in corners
+```
+
+## 5. Volumetric light
+
+**Commit:** `4e4d7e22fadc6ac140324b0c0df89eba2588a54b` (`4e4d7e2`) — "volumetric light through light fog/1.45"
+
+```text
+VOLUMETRIC LIGHT THROUGH LIGHT FOG
+```
+
+## 6. Selective bloom
+
+**Commit:** `8f23d98c20b9cc22af86ac5d9097da367654a588` (`8f23d98`) — "boom on emmisive surfaces only/1.66"
+
+```text
+boom on emmisive surfaces only
+```
+
+## 7. ACES tone mapping and performance
+
+**Commit:** `be2b8e948a6ccf8dd3738ff55b01f04a2a7288de` (`be2b8e9`) — "ACES tone mapping, then balance exposure. keep it running smoothly in the browser/1.91"
+
+```text
+ACES tone mapping, then balance exposure. keep it running smoothly in the browser
+```
+
+## 8. Street style: remove barricades and gate
+
+**Commit:** `c504ac1f5a2c21243b1c18c9aa2054195d74bd1e` (`c504ac1`) — "remove the blue white barricades, and the starting gate, this game is more of street style and not formula style racing/2.10"
+
+```text
+remove the blue white barricades, and the starting gate, this game is more of street style and not formula style racing
+```
+
+## 9. Dense forest
+
+**Commit:** not committed yet (changes are in the working tree of `index.html`). Replace this line with the hash once you commit.
+
+```text
+the surrounding should be a forest with a lot of dense tree, i must not be able to see the horizon on either sides because of the dense forest. ensure there is proper memory management that means vanish the trees that aren't in my camera. the trees themselves have no collision since the barricade alone will prevent me from going to the forest. ensure they are as light as possible. it will also help with rays of lights going through the trees.
+```
+
+## 10. This file
+
+**Commit:** not committed yet.
+
+```text
+can you fill the prompts.md will all the prompts i hit so far, and with commit hash
+```

@@ -58,6 +58,7 @@ import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 
 /* ==========================================================================
  * ARCHITECTURE (short)
@@ -163,13 +164,13 @@ const CONFIG = {
     objectOpacity: 0.55,  // extra AO ring under trees / cones / lamp posts
   },
   // Light haze: colour is shared with the sky so distant mountains melt into the horizon.
-  fog: { color: 0x86c0f2, near: 70, far: 1000 },
+  fog: { color: 0x86c0f2, density: 0.0028 }, // exponential fog: hides the forest's far edge / chunk pop-in
   // Sun direction. Lower elevation = longer shadows and more visible light shafts.
   sun: { azimuth: 55, elevation: 34 }, // degrees; azimuth 0 = +Z, 90 = +X
   // Volumetric light: soft additive god-ray shafts along the sun direction + sun glow.
   volumetric: {
     enabled: true,
-    count: 70,            // number of shafts scattered around the track
+    count: 110,           // number of shafts scattered around the track (mostly inside the forest)
     color: 0xfff0c8,      // shaft tint (warm)
     intensity: 0.15,      // brightness of each shaft (additive)
     length: [45, 90],     // min/max shaft length (m)
@@ -190,7 +191,7 @@ const CONFIG = {
     headlight: 2.6,       // headlight emissive intensity
     tailIdle: 0.18,       // taillight intensity while coasting
     tailBrake: 3.2,       // taillight intensity while braking
-    lamp: 2.4,            // lamp-post head intensity
+    lamp: 1.5,            // lamp-post head intensity
   },
   // Rendering: ACES filmic tone mapping + exposure (applied by OutputPass, after bloom is added in HDR).
   render: {
@@ -208,8 +209,23 @@ const CONFIG = {
     bloomScale: 0.5,      // bloom pass resolution relative to the main render
     hudHz: 20,            // HUD DOM update rate
   },
+  // Dense forest on both sides. Built from chunks (track segment x side x depth band) that are
+  // created lazily near the car, frustum-culled by three.js, and DISPOSED when far away.
+  forest: {
+    enabled: true,
+    seed: 4242,
+    chunkLength: 30,        // metres of track per chunk
+    // Lateral bands measured from the track boundary (wallOffset). Far band = bigger trees, sparser.
+    bands: [
+      { from: 4,  to: 44,  density: 0.105, scale: [0.9, 1.5] },  // trees per m^2
+      { from: 44, to: 120, density: 0.030, scale: [1.6, 2.4] },  // tall canopy that closes the horizon
+    ],
+    drawRadius: 380,        // chunks closer than this are built
+    disposeRadius: 470,     // chunks farther than this are freed (GPU buffers released)
+    shadowRadius: 110,      // only chunks this close cast shadows (cheap shadow pass)
+    buildsPerFrame: 3,      // spreads chunk creation so there are no hitches while driving
+  },
   world: {
-    treeCount: 230,
     shadows: true,
     seed: 1337,
   },
@@ -252,9 +268,9 @@ document.body.appendChild(renderer.domElement);
 
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(SKY);          // same colour as the fog -> seamless horizon
-scene.fog = new THREE.Fog(SKY, CONFIG.fog.near, CONFIG.fog.far);
+scene.fog = new THREE.FogExp2(SKY, CONFIG.fog.density);
 
-const camera = new THREE.PerspectiveCamera(CONFIG.camera.fovBase, window.innerWidth / window.innerHeight, 0.5, 2500);
+const camera = new THREE.PerspectiveCamera(CONFIG.camera.fovBase, window.innerWidth / window.innerHeight, 0.5, 1800);
 
 // Lights: soft sky/ground fill + a sun that follows the car (keeps shadow map tight)
 scene.add(new THREE.HemisphereLight(0xcfe8ff, 0x4a6b3a, 1.6));
@@ -525,46 +541,9 @@ function buildScenery(track) {
   ground.receiveShadow = true;
   g.add(ground);
 
-  // Distance from a point to the centreline (coarse but fine for placement)
-  const distToTrack = (px, pz) => {
-    let m = Infinity;
-    for (let i = 0; i < N; i += 2) { const dx = px - track.x[i], dz = pz - track.z[i], d = dx * dx + dz * dz; if (d < m) m = d; }
-    return Math.sqrt(m);
-  };
-
-  // --- Trees (instanced: 1 trunk mesh + 1 foliage mesh for ALL trees) ---
-  const trees = [];
-  let guard = 0;
-  while (trees.length < CONFIG.world.treeCount && guard++ < 5000) {
-    let x, z;
-    if (rand() < 0.7) { // near the track so there's something to whoosh past
-      const i = (rand() * N) | 0, side = rand() < 0.5 ? -1 : 1, off = wl + 6 + rand() * 45;
-      x = track.x[i] - track.tz[i] * side * off; z = track.z[i] + track.tx[i] * side * off;
-    } else {            // scattered further out
-      x = (rand() - 0.5) * 900; z = (rand() - 0.5) * 800;
-    }
-    if (distToTrack(x, z) < wl + 5) continue;
-    trees.push({ x, z, s: 0.8 + rand() * 0.9, shade: rand(), rot: rand() * Math.PI });
-  }
-  const trunkGeo = new THREE.CylinderGeometry(0.3, 0.45, 2.2, 5); trunkGeo.translate(0, 1.1, 0);
-  const leafGeo = new THREE.ConeGeometry(2.3, 4.2, 6); leafGeo.translate(0, 2.1, 0);
-  const trunks = new THREE.InstancedMesh(trunkGeo, lambert(0x6b4a2b), trees.length);
-  const leaves = new THREE.InstancedMesh(leafGeo, lambert(0xffffff), trees.length * 2);
-  const dummy = new THREE.Object3D(), tmpC = new THREE.Color();
+  // Trees live in the chunked forest (see FOREST section); only small props are built here.
+  const dummy = new THREE.Object3D();
   const blobs = []; // [x, z, diameter] soft contact shadows, drawn in one instanced mesh below
-  trees.forEach((t, k) => {
-    blobs.push([t.x, t.z, 6.2 * t.s]);
-    dummy.position.set(t.x, 0, t.z); dummy.rotation.set(0, t.rot, 0); dummy.scale.setScalar(t.s); dummy.updateMatrix();
-    trunks.setMatrixAt(k, dummy.matrix);
-    for (let l = 0; l < 2; l++) { // two stacked cones per tree
-      dummy.position.set(t.x, (1.7 + l * 2.1) * t.s, t.z);
-      dummy.scale.setScalar(t.s * (1 - l * 0.35)); dummy.updateMatrix();
-      leaves.setMatrixAt(k * 2 + l, dummy.matrix);
-      leaves.setColorAt(k * 2 + l, tmpC.setHSL(0.30 + t.shade * 0.06, 0.55, 0.26 + t.shade * 0.12 + l * 0.04));
-    }
-  });
-  trunks.castShadow = leaves.castShadow = true;
-  g.add(trunks, leaves);
 
   // --- Traffic cones + lamp pillars just outside the track boundary (depth cues) ---
   const coneGeo = new THREE.ConeGeometry(0.4, 1.0, 6); coneGeo.translate(0, 0.5, 0);
@@ -616,7 +595,7 @@ function buildScenery(track) {
   }
 
   // --- Distant low-poly mountains ring ---
-  const mtnMat = lambert(0x7d8fa8);
+  const mtnMat = lambert(0x9db6d2, { fog: false }); // fog:false + pre-hazed colour: stays visible above the tree line
   for (let k = 0; k < 18; k++) {
     const a = (k / 18) * Math.PI * 2 + rand() * 0.2, r = 650 + rand() * 250, h = 90 + rand() * 120;
     const m = new THREE.Mesh(new THREE.ConeGeometry(70 + rand() * 80, h, 5 + ((rand() * 2) | 0)), mtnMat);
@@ -684,6 +663,125 @@ function buildCarModel() {
 /* ============================ GAME STATE / SETUP ========================= */
 const track = new Track(CONFIG.track);
 scene.add(buildScenery(track));
+
+/* ================================ FOREST ================================= */
+/**
+ * Dense, collision-free forest, built to be as light as possible:
+ *  - ONE shared tree geometry (trunk + 3 cones merged, vertex-coloured, 21 triangles, no UVs/textures)
+ *    and ONE shared material. Per-tree data is just a matrix + a tint.
+ *  - Trees are grouped into CHUNKS (track segment x side x depth band). Each chunk is one InstancedMesh
+ *    with its own bounding sphere, so three.js frustum-culls whole chunks: trees outside the camera view
+ *    cost no draw call and no vertex work.
+ *  - Chunks are created lazily near the car, and DISPOSED (GPU buffers released) when far away. Tree
+ *    positions come from a seeded RNG per chunk, so nothing is stored - chunks are re-generated identically.
+ *  - Only chunks close to the car cast shadows.
+ *  - Trees never collide: the track boundary keeps the car out, and trees start beyond it.
+ */
+function createForest(trackRef) {
+  const F = CONFIG.forest, wl = trackRef.cfg.wallOffset, N = trackRef.N;
+  const group = new THREE.Group(); group.name = 'forest';
+  if (!F.enabled) return { group, update() {}, stats: () => ({ built: 0, total: 0 }) };
+
+  // --- shared tree geometry: merged + vertex colours (21 triangles) ---
+  const parts = [];
+  const part = (geo, hex, centerY) => {
+    geo.translate(0, centerY, 0); geo.deleteAttribute('uv');
+    const c = new THREE.Color(hex), n = geo.attributes.position.count, col = new Float32Array(n * 3);
+    for (let i = 0; i < n; i++) { col[i * 3] = c.r; col[i * 3 + 1] = c.g; col[i * 3 + 2] = c.b; }
+    geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+    parts.push(geo);
+  };
+  part(new THREE.CylinderGeometry(0.3, 0.42, 2.2, 3, 1, true), 0x5a3d24, 1.1);  // trunk
+  part(new THREE.ConeGeometry(2.5, 4.2, 5, 1, true), 0x1f5a2c, 3.5);            // lower skirt (darkest)
+  part(new THREE.ConeGeometry(1.9, 3.6, 5, 1, true), 0x2a6f35, 5.4);            // middle
+  part(new THREE.ConeGeometry(1.25, 3.0, 5, 1, true), 0x37873f, 7.1);           // top (lightest)
+  const treeGeo = mergeGeometries(parts); parts.forEach((p) => p.dispose());
+  const treeMat = lambert(0xffffff, { vertexColors: true });
+
+  // --- spatial hash of track samples: cheap "is this spot too close to the road?" test ---
+  const clearance = wl + F.bands[0].from, cell = clearance, hash = new Map();
+  const key = (cx, cz) => cx * 100003 + cz;
+  for (let i = 0; i < N; i++) {
+    const k = key(Math.floor(trackRef.x[i] / cell), Math.floor(trackRef.z[i] / cell));
+    (hash.get(k) ?? hash.set(k, []).get(k)).push(i);
+  }
+  const tooClose = (x, z) => {
+    const cx = Math.floor(x / cell), cz = Math.floor(z / cell), c2 = (clearance - 1.5) ** 2;
+    for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) {
+      const list = hash.get(key(cx + dx, cz + dz)); if (!list) continue;
+      for (const i of list) { const ex = x - trackRef.x[i], ez = z - trackRef.z[i]; if (ex * ex + ez * ez < c2) return true; }
+    }
+    return false;
+  };
+
+  // --- plan chunks (cheap: just centres + radii, no geometry yet) ---
+  const segCount = Math.max(1, Math.round(trackRef.length / F.chunkLength));
+  const segLen = trackRef.length / segCount, perSeg = N / segCount;
+  const chunks = [];
+  for (let seg = 0; seg < segCount; seg++) for (const side of [-1, 1]) F.bands.forEach((band, bi) => {
+    const mid = Math.floor((seg + 0.5) * perSeg) % N, lat = side * (wl + (band.from + band.to) / 2);
+    chunks.push({
+      seg, side, bi, mesh: null,
+      cx: trackRef.x[mid] - trackRef.tz[mid] * lat, cz: trackRef.z[mid] + trackRef.tx[mid] * lat,
+      radius: Math.hypot(segLen / 2, (band.to - band.from) / 2) + 6,
+    });
+  });
+
+  const dummy = new THREE.Object3D();
+  function build(ch) {
+    const band = F.bands[ch.bi], rnd = mulberry32(F.seed + ch.seg * 7919 + (ch.side > 0 ? 1 : 2) * 104729 + ch.bi * 1299709);
+    const target = Math.round(band.density * segLen * (band.to - band.from));
+    const mats = new Float32Array(target * 16), tints = new Float32Array(target * 3);
+    let n = 0;
+    for (let t = 0; t < target; t++) {
+      const i = (Math.floor(ch.seg * perSeg + rnd() * perSeg)) % N;
+      const lat = ch.side * (wl + band.from + rnd() * (band.to - band.from));
+      const x = trackRef.x[i] - trackRef.tz[i] * lat, z = trackRef.z[i] + trackRef.tx[i] * lat;
+      // always consume the same RNG draws so a rebuilt chunk is identical
+      const s = band.scale[0] + rnd() * (band.scale[1] - band.scale[0]), yaw = rnd() * 6.283, sq = 0.85 + rnd() * 0.35, l = 0.78 + rnd() * 0.34, r1 = rnd(), r2 = rnd();
+      if (tooClose(x, z)) continue;
+      dummy.position.set(x, 0, z); dummy.rotation.set(0, yaw, 0); dummy.scale.set(s * sq, s * (0.9 + 0.25 * r1), s * sq); dummy.updateMatrix();
+      dummy.matrix.toArray(mats, n * 16);
+      tints[n * 3] = l * (0.9 + 0.2 * r1); tints[n * 3 + 1] = l; tints[n * 3 + 2] = l * (0.88 + 0.24 * r2); // subtle per-tree colour variation
+      n++;
+    }
+    if (n === 0) return null;
+    const mesh = new THREE.InstancedMesh(treeGeo, treeMat, n);
+    mesh.instanceMatrix.array.set(mats.subarray(0, n * 16));
+    mesh.instanceColor = new THREE.InstancedBufferAttribute(tints.slice(0, n * 3), 3);
+    mesh.matrixAutoUpdate = false;       // static: matrices live in the instance buffer
+    mesh.receiveShadow = true;
+    mesh.userData.dynamic = true;        // keeps the bloom pass from caching this (it comes and goes)
+    mesh.computeBoundingSphere();        // enables per-chunk frustum culling
+    return mesh;
+  }
+
+  let built = 0;
+  return {
+    group,
+    /** Build chunks that came into range, free the ones that left. Call every few frames. */
+    update(px, pz, maxBuilds = F.buildsPerFrame) {
+      const want = [];
+      for (const ch of chunks) {
+        const d = Math.hypot(ch.cx - px, ch.cz - pz) - ch.radius;
+        if (ch.mesh) {
+          if (d > F.disposeRadius) { group.remove(ch.mesh); ch.mesh.dispose(); ch.mesh.instanceColor = null; ch.mesh = null; built--; }
+          else ch.mesh.castShadow = d < F.shadowRadius;
+        } else if (!ch.empty && d < F.drawRadius) want.push([d, ch]);
+      }
+      want.sort((a, b) => a[0] - b[0]);
+      for (let k = 0; k < want.length && k < maxBuilds; k++) {
+        const ch = want[k][1], mesh = build(ch);
+        if (!mesh) { ch.empty = true; continue; }
+        mesh.castShadow = want[k][0] < F.shadowRadius;
+        ch.mesh = mesh; group.add(mesh); built++;
+      }
+    },
+    stats: () => ({ built, total: chunks.length }),
+  };
+}
+const forest = createForest(track);
+scene.add(forest.group);
 scene.add(track.build());
 
 /* ========================== VOLUMETRIC LIGHT ============================= */
@@ -740,7 +838,7 @@ function buildVolumetricLight(trackRef) {
   for (let k = 0; k < V.count; k++) {
     const i = (rand() * trackRef.N) | 0;
     const side = rand() < 0.5 ? -1 : 1;
-    const lat = rand() < 0.3 ? (rand() * 2 - 1) * wl * 0.8 : side * (wl + 4 + rand() * 45); // some shafts cross the road
+    const lat = rand() < 0.3 ? (rand() * 2 - 1) * wl * 0.8 : side * (wl + 4 + rand() * 80); // some shafts cross the road, most sit among the trees
     const p = trackRef.edge(i, lat, 0);
     const r = V.radius[0] + rand() * (V.radius[1] - V.radius[0]);
     const L = V.length[0] + rand() * (V.length[1] - V.length[0]);
@@ -821,7 +919,7 @@ const post = (() => {
     darkMat = new THREE.MeshBasicMaterial({ color: 0x000000 });
     black = new THREE.Color(0x000000);
     const mask = new THREE.Layers(); mask.set(BLOOM_LAYER);
-    scene.traverse((o) => { if (o.isMesh && !o.layers.test(mask)) toDarken.push([o, o.material]); });
+    scene.traverse((o) => { if (o.isMesh && !o.layers.test(mask) && !o.userData.dynamic) toDarken.push([o, o.material]); });
   }
   finalComposer.addPass(new OutputPass()); // tone mapping + colour space
 
@@ -844,10 +942,12 @@ const post = (() => {
         const bg = scene.background, fog = scene.fog, glow = volumetric.glow;
         for (const [o] of toDarken) o.material = darkMat;       // bloom pass: only emissives keep colour
         scene.background = black; scene.fog = null; if (glow) glow.visible = false;
+        forest.group.visible = false; // trees never emit light: skipping them saves a lot of bloom-pass work
         renderer.shadowMap.autoUpdate = false; renderer.shadowMap.needsUpdate = true; // refresh shadow map once per frame
         bloomComposer.render();
         for (const [o, m] of toDarken) o.material = m;          // restore for the real render
         scene.background = bg; scene.fog = fog; if (glow) glow.visible = true;
+        forest.group.visible = true;
       }
       finalComposer.render();
     },
@@ -897,6 +997,7 @@ function placeCar(i, lateral = 0) {
   lap.lastP = i / t.N;
 }
 placeCar(track.N - 8); // grid slot just behind the start line
+forest.update(car.x, car.z, Infinity); // initial forest: build everything in range at once
 
 /* ================================ INPUT ================================== */
 const keys = new Set();
@@ -1106,7 +1207,7 @@ function updateHud() {
 /* ================================== LOOP ================================= */
 snapCamera();
 let last = performance.now();
-let hudTimer = 0;
+let hudTimer = 0, forestTimer = 0;
 function frame(now) {
   requestAnimationFrame(frame);
   const rawMs = now - last;
@@ -1124,6 +1225,8 @@ function frame(now) {
   updateCamera(dt);
   hudTimer += dt;
   if (hudTimer >= 1 / CONFIG.performance.hudHz) { hudTimer = 0; updateHud(); } // DOM writes are costly: throttle
+  forestTimer += dt;
+  if (forestTimer > 0.15) { forestTimer = 0; forest.update(car.x, car.z); }
   volumetric.update(now / 1000);
   post.render();
   updateAdaptiveResolution(rawMs, now);
