@@ -14,30 +14,15 @@
   #speedUnit { font-size: 16px; opacity: .85; }
   #speedBar { width: 220px; height: 8px; margin: 8px 0 0 auto; background: rgba(0,0,0,.35); border-radius: 4px; overflow: hidden; }
   #speedFill { height: 100%; width: 0%; background: linear-gradient(90deg, #4ade80, #facc15, #ef4444); }
-  #lapBox { position: absolute; left: 24px; top: 20px; font-size: 18px; line-height: 1.5; background: rgba(0,0,0,.28); padding: 10px 16px; border-radius: 8px; }
-  #lapBox b { font-size: 26px; }
-  #hints { position: absolute; left: 24px; bottom: 22px; font-size: 13px; line-height: 1.6; background: rgba(0,0,0,.28); padding: 8px 14px; border-radius: 8px; }
-  #hints kbd { background: rgba(255,255,255,.2); border-radius: 4px; padding: 1px 6px; margin: 0 1px; }
   #warn { position: absolute; top: 18%; width: 100%; text-align: center; font-size: 34px; font-weight: 700; color: #ffb4a8; letter-spacing: 3px; }
   #toast { position: absolute; top: 90px; width: 100%; text-align: center; font-size: 26px; font-weight: 700; color: #fde68a; opacity: 0; transition: opacity .4s; }
 </style>
 </head>
 <body>
 <div id="hud">
-  <div id="lapBox">
-    LAP <b id="lapNum">1</b><br />
-    TIME <span id="lapTime">0:00.000</span><br />
-    LAST <span id="lastLap">--:--.---</span><br />
-    BEST <span id="bestLap">--:--.---</span>
-  </div>
   <div id="speedBox">
     <div><span id="speed">0</span> <span id="speedUnit">km/h</span></div>
     <div id="speedBar"><div id="speedFill"></div></div>
-  </div>
-  <div id="hints">
-    <kbd>W</kbd>/<kbd>↑</kbd> accelerate &nbsp; <kbd>S</kbd>/<kbd>↓</kbd> brake / reverse<br />
-    <kbd>A</kbd><kbd>D</kbd>/<kbd>←</kbd><kbd>→</kbd> steer &nbsp; <kbd>Space</kbd> handbrake (drift)<br />
-    <kbd>R</kbd> reset onto track
   </div>
   <div id="warn"></div>
   <div id="toast"></div>
@@ -134,7 +119,6 @@ const CONFIG = {
       [0,125],[110,125],[185,85],[205,20],[165,-35],[105,-45],[80,-70],[80,-145],
       [50,-178],[-60,-165],[-125,-120],[-165,-50],[-155,30],[-105,90],
     ],
-    checkpoints: [0.25, 0.5, 0.75], // fractions of the lap that must be passed in order
   },
   // Procedural normal maps (generated at startup, no image files).
   // strength = how bumpy the generated heightfield is, scale = normalScale used by the material
@@ -263,11 +247,6 @@ function mulberry32(seed) { // tiny seeded RNG so scenery is identical every run
 }
 const BLOOM_LAYER = 1; // objects with this layer enabled glow (everything else is blacked out in the bloom pass)
 const lambert = (color, extra = {}) => new THREE.MeshLambertMaterial({ color, flatShading: true, ...extra });
-const fmtTime = (t) => {
-  if (t == null) return '--:--.---';
-  const m = Math.floor(t / 60), s = t - m * 60;
-  return `${m}:${s.toFixed(3).padStart(6, '0')}`;
-};
 
 /* ============================ RENDERER / SCENE =========================== */
 const SKY = CONFIG.fog.color;
@@ -1083,7 +1062,6 @@ const car = {
   steer: 0, yawRate: 0, spin: 0, roll: 0, pitch: 0,
   idx: 0, lat: 0, onRoad: true, vF: 0, vR: 0,
 };
-const lap = { number: 1, time: 0, last: null, best: null, running: false, checkpoint: 0, lastP: 0 };
 
 /** Put car on the centreline at sample i, facing along the track, standing still. */
 function placeCar(i, lateral = 0) {
@@ -1092,7 +1070,6 @@ function placeCar(i, lateral = 0) {
   car.heading = Math.atan2(t.tx[i], t.tz[i]);
   car.vx = car.vz = 0; car.steer = car.yawRate = 0; car.roll = car.pitch = 0;
   car.idx = i; car.lat = lateral; car.onRoad = true;
-  lap.lastP = i / t.N;
 }
 placeCar(track.N - 8); // grid slot just behind the start line
 for (const f of fields) f.update(car.x, car.z, Infinity); // initial world: build everything in range at once
@@ -1218,26 +1195,6 @@ function stepCar(dt, input) {
   car.braking = input.brake && vF > 0.5 || input.handbrake || (input.throttle && vF < -0.5);
 }
 
-/** Lap counting with ordered checkpoints (prevents cheating by reversing over the line). */
-function updateLaps(dt) {
-  const p = car.idx / track.N;
-  const cps = CONFIG.track.checkpoints;
-  if (!lap.running && Math.hypot(car.vx, car.vz) > 1) lap.running = true;
-  if (lap.running) lap.time += dt;
-
-  if (lap.checkpoint < cps.length) {
-    const target = cps[lap.checkpoint];
-    if (p >= target && p < target + 0.15) lap.checkpoint++;
-  }
-  if (lap.lastP > 0.85 && p < 0.15 && lap.checkpoint >= cps.length) { // forward across the line, all checkpoints hit
-    lap.last = lap.time;
-    if (lap.best == null || lap.time < lap.best) { lap.best = lap.time; toast('NEW BEST ' + fmtTime(lap.time)); }
-    else toast('LAP ' + fmtTime(lap.time));
-    lap.number++; lap.time = 0; lap.checkpoint = 0;
-  }
-  lap.lastP = p;
-}
-
 /* ================================ CAMERA ================================= */
 let camHeading = car.heading;
 const camLook = new THREE.Vector3();
@@ -1285,7 +1242,7 @@ function syncCarMesh() {
 }
 
 const $ = (id) => document.getElementById(id);
-const hud = { speed: $('speed'), fill: $('speedFill'), lapNum: $('lapNum'), lapTime: $('lapTime'), last: $('lastLap'), best: $('bestLap'), warn: $('warn'), toast: $('toast') };
+const hud = { speed: $('speed'), fill: $('speedFill'), warn: $('warn'), toast: $('toast') };
 let toastTimer = 0;
 function toast(msg) { hud.toast.textContent = msg; hud.toast.style.opacity = 1; clearTimeout(toastTimer); toastTimer = setTimeout(() => (hud.toast.style.opacity = 0), 2200); }
 
@@ -1293,10 +1250,6 @@ function updateHud() {
   const sp = Math.hypot(car.vx, car.vz);
   hud.speed.textContent = Math.round(sp * CONFIG.hud.speedScale);
   hud.fill.style.width = clamp(sp / CONFIG.car.maxSpeed, 0, 1) * 100 + '%';
-  hud.lapNum.textContent = lap.number;
-  hud.lapTime.textContent = fmtTime(lap.time);
-  hud.last.textContent = fmtTime(lap.last);
-  hud.best.textContent = fmtTime(lap.best);
   // Wrong way: moving fast against the track direction
   const i = car.idx, along = car.vx * track.tx[i] + car.vz * track.tz[i];
   hud.warn.textContent = along < -6 ? 'WRONG WAY' : (!car.onRoad && sp > 8 ? 'OFF ROAD' : '');
@@ -1318,7 +1271,6 @@ function frame(now) {
   const input = readInput();
   for (let k = 0; k < steps; k++) stepCar(h, input);
 
-  updateLaps(dt);
   syncCarMesh();
   updateCamera(dt);
   hudTimer += dt;

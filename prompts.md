@@ -14,8 +14,9 @@ Every prompt sent so far while building the low-poly racing game ([index.html](i
 | 8 | Remove blue/white barricades and starting gate | `c504ac1` |
 | 9 | Dense forest on both sides, culling, light trees | `c62ba98` |
 | 10 | Fill prompts.md with all prompts and commit hashes | `c62ba98` |
-| 11 | New assets get all earlier treatments; remove cones, kerbs, gravel; add bushes and wooden fence | _not committed yet_ |
-| 12 | Log every delta in prompts.md | _not committed yet_ |
+| 11 | New assets get all earlier treatments; remove cones, kerbs, gravel; add bushes and wooden fence | `adf533a` |
+| 12 | Log every delta in prompts.md | `adf533a` |
+| 13 | Remove lap/time/last/best HUD and bottom-left control tips | _not committed yet_ |
 
 ---
 
@@ -126,7 +127,7 @@ can you fill the prompts.md will all the prompts i hit so far, and with commit h
 
 ## 11. Treat new assets like everything else; swap kerbs/gravel for bushes and a fence
 
-**Commit:** not committed yet (working tree). Replace this line with the hash once you commit.
+**Commit:** `adf533ace9bf3ad8d82da2e9bfbf1ff99ea119a7` (`adf533a`) — "4EUR" (same commit as #12)
 
 **Delta:** removed the traffic cones, red/white kerbs and gravel run-off (and their gravel normal map and config). Added chunked, streamed bushes covering the strip beside the road (no collision) and a wooden post-and-rail fence at the boundary (the only collision). Introduced a shared chunk-field system that now also drives the forest. Standing rule: every new asset gets all earlier prompts applied.
 
@@ -136,10 +137,20 @@ from now onwards, any new asset you add, ensure all the previous prompts are app
 
 ## 12. Log every delta
 
-**Commit:** not committed yet.
+**Commit:** `adf533ace9bf3ad8d82da2e9bfbf1ff99ea119a7` (`adf533a`) — "4EUR"
 
 **Delta:** this file now gets updated after every change: new prompt text, a one-line summary of what changed, and the commit hash once known.
 
 ```text
 for every delta fill the prompt.md
+```
+
+## 13. Strip the lap HUD and control tips
+
+**Commit:** not committed yet.
+
+**Delta:** removed the top-left LAP / TIME / LAST / BEST box and the bottom-left control-tips box from the HUD. Since nothing displays lap data any more, the lap-counting code (checkpoints, timers, lap toasts, `fmtTime`) was removed too. The HUD now shows speed (plus the "OFF ROAD" / "WRONG WAY" warning and the reset toast). The checkered start line stays as road decoration.
+
+```text
+remove, LAP TIME LAST BEST, remove the control tip on the bottom left.
 ```
