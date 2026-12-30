@@ -12,8 +12,10 @@ Every prompt sent so far while building the low-poly racing game ([index.html](i
 | 6 | Bloom on emissive surfaces only | `8f23d98` |
 | 7 | ACES tone mapping, balance exposure, run smoothly | `be2b8e9` |
 | 8 | Remove blue/white barricades and starting gate | `c504ac1` |
-| 9 | Dense forest on both sides, culling, light trees | _not committed yet_ |
-| 10 | Fill prompts.md with all prompts and commit hashes | _not committed yet_ |
+| 9 | Dense forest on both sides, culling, light trees | `c62ba98` |
+| 10 | Fill prompts.md with all prompts and commit hashes | `c62ba98` |
+| 11 | New assets get all earlier treatments; remove cones, kerbs, gravel; add bushes and wooden fence | _not committed yet_ |
+| 12 | Log every delta in prompts.md | _not committed yet_ |
 
 ---
 
@@ -108,7 +110,7 @@ remove the blue white barricades, and the starting gate, this game is more of st
 
 ## 9. Dense forest
 
-**Commit:** not committed yet (changes are in the working tree of `index.html`). Replace this line with the hash once you commit.
+**Commit:** `c62ba98bd43ec23cc9f97100bb16677ab28071dc` (`c62ba98`) — "2.90" (same commit as #10; its subject is only a cost number)
 
 ```text
 the surrounding should be a forest with a lot of dense tree, i must not be able to see the horizon on either sides because of the dense forest. ensure there is proper memory management that means vanish the trees that aren't in my camera. the trees themselves have no collision since the barricade alone will prevent me from going to the forest. ensure they are as light as possible. it will also help with rays of lights going through the trees.
@@ -116,8 +118,28 @@ the surrounding should be a forest with a lot of dense tree, i must not be able 
 
 ## 10. This file
 
-**Commit:** not committed yet.
+**Commit:** `c62ba98bd43ec23cc9f97100bb16677ab28071dc` (`c62ba98`) — "2.90"
 
 ```text
 can you fill the prompts.md will all the prompts i hit so far, and with commit hash
+```
+
+## 11. Treat new assets like everything else; swap kerbs/gravel for bushes and a fence
+
+**Commit:** not committed yet (working tree). Replace this line with the hash once you commit.
+
+**Delta:** removed the traffic cones, red/white kerbs and gravel run-off (and their gravel normal map and config). Added chunked, streamed bushes covering the strip beside the road (no collision) and a wooden post-and-rail fence at the boundary (the only collision). Introduced a shared chunk-field system that now also drives the forest. Standing rule: every new asset gets all earlier prompts applied.
+
+```text
+from now onwards, any new asset you add, ensure all the previous prompts are applied to it. now remove the contes and the red/white stripe pavements and the race course mud, and add bushes to cover those tracks, add a wooden fence o. the busehs dont need any collision or anything since the fence alone has the collision
+```
+
+## 12. Log every delta
+
+**Commit:** not committed yet.
+
+**Delta:** this file now gets updated after every change: new prompt text, a one-line summary of what changed, and the commit hash once known.
+
+```text
+for every delta fill the prompt.md
 ```

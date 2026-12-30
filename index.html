@@ -65,7 +65,7 @@ import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
  *  1. CONFIG ........ every tunable number lives here.
  *  2. Track ......... closed Catmull-Rom spline -> N evenly spaced samples
  *                     (position + tangent). Used for BOTH the visual meshes
- *                     (road, kerbs, walls) and the physics queries, so what
+ *                     (road, fence line) and the physics queries, so what
  *                     you see is exactly what you collide with.
  *  3. Car model ..... Group of low-poly boxes/frustums/cylinders.
  *  4. Physics ....... 2D (x,z) arcade model. World velocity is split into
@@ -74,7 +74,7 @@ import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
  *                       lateral : exponential "grip" decay -> slide/drift
  *                       yaw     : steering * speed-dependent factor
  *                     Walls (lateral distance from centreline) keep the car
- *                     inside; gravel/grass outside the kerbs slows it.
+ *                     inside; grass/bushes outside the road slows it.
  *  5. Camera ........ chase cam with lagged heading + position.
  *  6. Loop .......... dt clamped, physics sub-stepped for stability.
  * ========================================================================== */
@@ -106,8 +106,8 @@ const CONFIG = {
     handbrakeYawBoost: 1.35, // extra rotation when handbrake is held
   },
   surface: {
-    offRoadDrag: 1.7,        // extra linear drag on gravel/grass (1/s)
-    offRoadGripScale: 0.55,  // grip multiplier on gravel/grass
+    offRoadDrag: 1.7,        // extra linear drag on grass/bushes (1/s)
+    offRoadGripScale: 0.55,  // grip multiplier on grass/bushes
     wallRestitution: 0.25,   // bounce off the track boundary
     wallScrub: 0.80,         // speed kept after a hard wall hit (1 = no loss)
   },
@@ -127,8 +127,7 @@ const CONFIG = {
     scale: 1.15,             // scales the whole layout
     samples: 600,            // centreline resolution
     halfWidth: 9,            // half road width
-    kerbWidth: 1.4,
-    wallOffset: 15,          // lateral distance of the (invisible) track boundary from the centreline
+    wallOffset: 15,          // lateral position of the wooden fence = the collision boundary
     // [x, z] control points of the closed loop, driven in this order.
     // Start/finish line sits at the first point; the grid is just behind it.
     points: [
@@ -142,7 +141,8 @@ const CONFIG = {
   // (set scale 0 to turn a surface's detail off). tile = metres covered by one texture repeat.
   surfaceDetail: {
     asphalt:  { strength: 2.2, scale: 0.9, tile: 5 },
-    gravel:   { strength: 4.5, scale: 1.3, tile: 3 },
+    wood:     { strength: 2.4, scale: 1.0 },          // fence grain
+    foliage:  { strength: 2.0, scale: 0.9 },          // bush leaf bumps
     grass:    { strength: 2.8, scale: 0.8, tile: 7 },
   },
   // Soft shadows: blurred shadow map from the sun + soft contact blobs under objects.
@@ -153,15 +153,15 @@ const CONFIG = {
     blurSamples: 8,       // VSM blur quality (cost!)
     bias: -0.0004,
     normalBias: 0.04,
-    blobOpacity: 0.4,     // contact shadow under trees / cones / lamp posts
+    blobOpacity: 0.4,     // contact shadow under lamp posts
     carBlobOpacity: 0.5,  // contact shadow under the car
   },
   // Baked ambient occlusion in corners (cheap vertex-colour / decal approach, no post-processing)
   ao: {
     enabled: true,
-    kerbAlpha: 0.3,       // darkness at kerb edges
-    kerbWidth: 1.0,
-    objectOpacity: 0.55,  // extra AO ring under trees / cones / lamp posts
+    fenceAlpha: 0.4,      // darkness of the ground where the fence stands
+    fenceWidth: 1.1,      // how far that darkening spreads (m)
+    objectOpacity: 0.55,  // extra AO ring under lamp posts
   },
   // Light haze: colour is shared with the sky so distant mountains melt into the horizon.
   fog: { color: 0x86c0f2, density: 0.0028 }, // exponential fog: hides the forest's far edge / chunk pop-in
@@ -224,6 +224,22 @@ const CONFIG = {
     disposeRadius: 470,     // chunks farther than this are freed (GPU buffers released)
     shadowRadius: 110,      // only chunks this close cast shadows (cheap shadow pass)
     buildsPerFrame: 3,      // spreads chunk creation so there are no hitches while driving
+  },
+  // Bushes: fill the strip between the road edge and the fence. NO collision (the fence is the boundary).
+  bushes: {
+    enabled: true,
+    seed: 777,
+    chunkLength: 30,
+    density: 0.6,           // bushes per m^2
+    scale: [0.8, 1.4],
+    drawRadius: 300, disposeRadius: 390, shadowRadius: 70, buildsPerFrame: 3,
+  },
+  // Wooden fence on the track boundary. The ONLY thing with collision (analytic, see wallOffset).
+  fence: {
+    enabled: true,
+    chunkLength: 60,
+    sectionSamples: 1,      // track samples per fence section (1 = a post about every 2 m)
+    drawRadius: 340, disposeRadius: 430, shadowRadius: 80, buildsPerFrame: 4,
   },
   world: {
     shadows: true,
@@ -318,15 +334,16 @@ function makeNormalMap({ size = 256, octaves, grain = 0, strength = 2, seed = 1 
   const rand = mulberry32(seed);
   const h = new Float32Array(size * size);
   for (const { cells, amp } of octaves) {
-    const lattice = new Float32Array(cells * cells);
+    const cx = Array.isArray(cells) ? cells[0] : cells, cy = Array.isArray(cells) ? cells[1] : cells; // [nx, ny] = streaky (wood grain)
+    const lattice = new Float32Array(cx * cy);
     for (let i = 0; i < lattice.length; i++) lattice[i] = rand();
     for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
-      const gx = (x / size) * cells, gy = (y / size) * cells;
+      const gx = (x / size) * cx, gy = (y / size) * cy;
       const x0 = Math.floor(gx), y0 = Math.floor(gy);
       const fx = smoothstep(0, 1, gx - x0), fy = smoothstep(0, 1, gy - y0);
-      const x1 = (x0 + 1) % cells, y1 = (y0 + 1) % cells;
-      const a = lattice[y0 * cells + x0], b = lattice[y0 * cells + x1];
-      const c = lattice[y1 * cells + x0], d = lattice[y1 * cells + x1];
+      const x1 = (x0 + 1) % cx, y1 = (y0 + 1) % cy;
+      const a = lattice[y0 * cx + x0], b = lattice[y0 * cx + x1];
+      const c = lattice[y1 * cx + x0], d = lattice[y1 * cx + x1];
       h[y * size + x] += amp * ((a + (b - a) * fx) * (1 - fy) + (c + (d - c) * fx) * fy);
     }
   }
@@ -359,7 +376,8 @@ const SURFACE_MAPS = (() => {
   const d = CONFIG.surfaceDetail;
   return {
     asphalt: makeNormalMap({ octaves: [{ cells: 8, amp: 0.5 }, { cells: 32, amp: 0.3 }], grain: 0.5, strength: d.asphalt.strength, seed: 11 }),
-    gravel: makeNormalMap({ octaves: [{ cells: 16, amp: 0.6 }, { cells: 64, amp: 0.7 }], grain: 0.5, strength: d.gravel.strength, seed: 22 }),
+    wood: makeNormalMap({ octaves: [{ cells: [2, 24], amp: 0.6 }, { cells: [4, 64], amp: 0.35 }], grain: 0.12, strength: d.wood.strength, seed: 55 }),
+    foliage: makeNormalMap({ octaves: [{ cells: 6, amp: 0.6 }, { cells: 24, amp: 0.5 }], grain: 0.3, strength: d.foliage.strength, seed: 66 }),
     grass: makeNormalMap({ octaves: [{ cells: 12, amp: 0.7 }, { cells: 48, amp: 0.5 }], grain: 0.3, strength: d.grass.strength, seed: 44 }),
   };
 })();
@@ -390,8 +408,8 @@ class Track {
       this.tx[i] = dx / l; this.tz[i] = dz / l;
     }
     this.length = curve.getLength();
-    this.roadEdge = cfg.halfWidth + cfg.kerbWidth; // beyond this = gravel/grass (slow)
-    this.maxLat = cfg.wallOffset;                  // beyond this = wall
+    this.roadEdge = cfg.halfWidth + 0.3;           // beyond this = grass/bushes (slow)
+    this.maxLat = cfg.wallOffset;                  // the fence: collision boundary
     this.q = { i: 0, lat: 0, rx: 0, rz: 0 };       // reusable query result
   }
 
@@ -442,7 +460,7 @@ class Track {
 
   /**
    * Ambient-occlusion decal: a transparent black strip whose opacity fades from alphaA at
-   * lateral offset latA to alphaB at latB. Used where surfaces meet (wall base, kerb edge).
+   * lateral offset latA to alphaB at latB. Used where surfaces meet (fence foot).
    */
   aoStrip(latA, alphaA, latB, alphaB, y) {
     const N = this.N, pos = [], col = [];
@@ -466,16 +484,12 @@ class Track {
   build() {
     const c = this.cfg, g = new THREE.Group(), D = CONFIG.surfaceDetail;
     const vc = { vertexColors: true, side: THREE.DoubleSide };
-    const matRoad = surfaceMaterial('asphalt', vc), matGravel = surfaceMaterial('gravel', vc);
+    const matRoad = surfaceMaterial('asphalt', vc);
     const col = (hex) => new THREE.Color(hex);
-    const [ASPH_A, ASPH_B, WHITE, RED, GRAVEL] = [col(0x3b3f47), col(0x434852), col(0xf4f4f4), col(0xd9342b), col(0xc2ad74)];
-    const hw = c.halfWidth, kw = c.kerbWidth, wl = c.wallOffset;
+    const [ASPH_A, ASPH_B, WHITE] = [col(0x3b3f47), col(0x434852), col(0xf4f4f4)];
+    const hw = c.halfWidth, wl = c.wallOffset;
     const road = { tile: D.asphalt.tile };
 
-    // Gravel run-off (between kerb and the track boundary) – visually marks the "off-road" zone
-    for (const s of [-1, 1]) {
-      g.add(this.strip(i => this.edge(i, s * (hw + kw), 0.03), i => this.edge(i, s * wl, 0.03), () => GRAVEL, matGravel, { tile: D.gravel.tile }));
-    }
     // Asphalt (slightly alternating tone per 4 samples gives a sense of speed)
     g.add(this.strip(i => this.edge(i, -hw, 0.08), i => this.edge(i, hw, 0.08), i => (((i / 4) | 0) % 2 ? ASPH_A : ASPH_B), matRoad, road));
     // Dashed centre line
@@ -484,16 +498,12 @@ class Track {
     for (const s of [-1, 1]) {
       g.add(this.strip(i => this.edge(i, s * (hw - 0.9), 0.12), i => this.edge(i, s * (hw - 0.5), 0.12), () => WHITE, matRoad, road));
     }
-    // Red/white kerbs
-    for (const s of [-1, 1]) {
-      g.add(this.strip(i => this.edge(i, s * hw, 0.14), i => this.edge(i, s * (hw + kw), 0.14), i => (((i / 2) | 0) % 2 ? RED : WHITE), matRoad, road));
-    }
-    // Corner AO decals at the kerb seams (no barriers: street-style open edges)
+    // Corner AO decals where the fence meets the ground (both sides of the fence line)
     if (CONFIG.ao.enabled) {
       const AO = CONFIG.ao;
       for (const s of [-1, 1]) {
-        g.add(this.aoStrip(s * (hw + kw), AO.kerbAlpha, s * (hw + kw + AO.kerbWidth), 0, 0.05));
-        g.add(this.aoStrip(s * (hw - AO.kerbWidth * 0.5), 0, s * hw, AO.kerbAlpha * 0.6, 0.1));
+        g.add(this.aoStrip(s * (wl - AO.fenceWidth), 0, s * wl, AO.fenceAlpha, 0.05));
+        g.add(this.aoStrip(s * wl, AO.fenceAlpha, s * (wl + AO.fenceWidth), 0, 0.05));
       }
     }
     g.add(this.buildStartLine());
@@ -545,19 +555,7 @@ function buildScenery(track) {
   const dummy = new THREE.Object3D();
   const blobs = []; // [x, z, diameter] soft contact shadows, drawn in one instanced mesh below
 
-  // --- Traffic cones + lamp pillars just outside the track boundary (depth cues) ---
-  const coneGeo = new THREE.ConeGeometry(0.4, 1.0, 6); coneGeo.translate(0, 0.5, 0);
-  const coneIdx = []; for (let i = 3; i < N; i += 10) coneIdx.push(i);
-  const cones = new THREE.InstancedMesh(coneGeo, lambert(0xff7a1a), coneIdx.length * 2);
-  coneIdx.forEach((i, k) => [-1, 1].forEach((s, m) => {
-    const off = wl + 1.6;
-    dummy.position.set(track.x[i] - track.tz[i] * s * off, 0, track.z[i] + track.tx[i] * s * off);
-    dummy.rotation.set(0, 0, 0); dummy.scale.setScalar(1); dummy.updateMatrix();
-    cones.setMatrixAt(k * 2 + m, dummy.matrix);
-    blobs.push([dummy.position.x, dummy.position.z, 2.0]);
-  }));
-  cones.castShadow = true; g.add(cones);
-
+  // --- Lamp posts just outside the fence (depth cues, street style) ---
   const poleGeo = new THREE.CylinderGeometry(0.22, 0.3, 7, 6); poleGeo.translate(0, 3.5, 0);
   const lampGeo = new THREE.BoxGeometry(1.5, 0.35, 0.8); lampGeo.translate(0, 7.1, 0);
   const lampIdx = []; for (let i = 15; i < N; i += 30) lampIdx.push(i);
@@ -582,7 +580,7 @@ function buildScenery(track) {
   blobMesh.renderOrder = 1;
   g.add(blobMesh);
 
-  // Tight, darker AO ring right at the foot of each object (trunk / cone / pole) = contact corner
+  // Tight, darker AO ring right at the foot of each lamp post = contact corner
   if (CONFIG.ao.enabled) {
     const aoMesh = new THREE.InstancedMesh(new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2), makeBlobMaterial(CONFIG.ao.objectOpacity), blobs.length);
     blobs.forEach(([x, z, d], k) => {
@@ -664,124 +662,224 @@ function buildCarModel() {
 const track = new Track(CONFIG.track);
 scene.add(buildScenery(track));
 
-/* ================================ FOREST ================================= */
+/* ===================== CHUNKED WORLD FIELDS (forest / bushes / fence) ===================== */
 /**
- * Dense, collision-free forest, built to be as light as possible:
- *  - ONE shared tree geometry (trunk + 3 cones merged, vertex-coloured, 21 triangles, no UVs/textures)
- *    and ONE shared material. Per-tree data is just a matrix + a tint.
- *  - Trees are grouped into CHUNKS (track segment x side x depth band). Each chunk is one InstancedMesh
- *    with its own bounding sphere, so three.js frustum-culls whole chunks: trees outside the camera view
- *    cost no draw call and no vertex work.
- *  - Chunks are created lazily near the car, and DISPOSED (GPU buffers released) when far away. Tree
- *    positions come from a seeded RNG per chunk, so nothing is stored - chunks are re-generated identically.
- *  - Only chunks close to the car cast shadows.
- *  - Trees never collide: the track boundary keeps the car out, and trees start beyond it.
+ * Shared streaming + culling machinery for every big repeated asset:
+ *  - the asset is split into CHUNKS; each chunk is ONE InstancedMesh with its own bounding sphere, so
+ *    three.js frustum-culls whole chunks (off-screen = no draw call, no vertex work);
+ *  - chunks are built lazily near the car (a few per frame, nearest first) and DISPOSED when far away
+ *    (GPU buffers released). Chunk content comes from a seeded RNG / pure maths, so a rebuilt chunk is
+ *    identical and nothing is stored;
+ *  - only nearby chunks cast shadows; every chunk mesh is flagged `dynamic` so the bloom pass ignores it.
+ * `chunks[i] = { cx, cz, radius, build() -> InstancedMesh | null }`
  */
-function createForest(trackRef) {
-  const F = CONFIG.forest, wl = trackRef.cfg.wallOffset, N = trackRef.N;
-  const group = new THREE.Group(); group.name = 'forest';
-  if (!F.enabled) return { group, update() {}, stats: () => ({ built: 0, total: 0 }) };
-
-  // --- shared tree geometry: merged + vertex colours (21 triangles) ---
-  const parts = [];
-  const part = (geo, hex, centerY) => {
-    geo.translate(0, centerY, 0); geo.deleteAttribute('uv');
-    const c = new THREE.Color(hex), n = geo.attributes.position.count, col = new Float32Array(n * 3);
-    for (let i = 0; i < n; i++) { col[i * 3] = c.r; col[i * 3 + 1] = c.g; col[i * 3 + 2] = c.b; }
-    geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
-    parts.push(geo);
-  };
-  part(new THREE.CylinderGeometry(0.3, 0.42, 2.2, 3, 1, true), 0x5a3d24, 1.1);  // trunk
-  part(new THREE.ConeGeometry(2.5, 4.2, 5, 1, true), 0x1f5a2c, 3.5);            // lower skirt (darkest)
-  part(new THREE.ConeGeometry(1.9, 3.6, 5, 1, true), 0x2a6f35, 5.4);            // middle
-  part(new THREE.ConeGeometry(1.25, 3.0, 5, 1, true), 0x37873f, 7.1);           // top (lightest)
-  const treeGeo = mergeGeometries(parts); parts.forEach((p) => p.dispose());
-  const treeMat = lambert(0xffffff, { vertexColors: true });
-
-  // --- spatial hash of track samples: cheap "is this spot too close to the road?" test ---
-  const clearance = wl + F.bands[0].from, cell = clearance, hash = new Map();
-  const key = (cx, cz) => cx * 100003 + cz;
-  for (let i = 0; i < N; i++) {
-    const k = key(Math.floor(trackRef.x[i] / cell), Math.floor(trackRef.z[i] / cell));
-    (hash.get(k) ?? hash.set(k, []).get(k)).push(i);
-  }
-  const tooClose = (x, z) => {
-    const cx = Math.floor(x / cell), cz = Math.floor(z / cell), c2 = (clearance - 1.5) ** 2;
-    for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) {
-      const list = hash.get(key(cx + dx, cz + dz)); if (!list) continue;
-      for (const i of list) { const ex = x - trackRef.x[i], ez = z - trackRef.z[i]; if (ex * ex + ez * ez < c2) return true; }
-    }
-    return false;
-  };
-
-  // --- plan chunks (cheap: just centres + radii, no geometry yet) ---
-  const segCount = Math.max(1, Math.round(trackRef.length / F.chunkLength));
-  const segLen = trackRef.length / segCount, perSeg = N / segCount;
-  const chunks = [];
-  for (let seg = 0; seg < segCount; seg++) for (const side of [-1, 1]) F.bands.forEach((band, bi) => {
-    const mid = Math.floor((seg + 0.5) * perSeg) % N, lat = side * (wl + (band.from + band.to) / 2);
-    chunks.push({
-      seg, side, bi, mesh: null,
-      cx: trackRef.x[mid] - trackRef.tz[mid] * lat, cz: trackRef.z[mid] + trackRef.tx[mid] * lat,
-      radius: Math.hypot(segLen / 2, (band.to - band.from) / 2) + 6,
-    });
-  });
-
-  const dummy = new THREE.Object3D();
-  function build(ch) {
-    const band = F.bands[ch.bi], rnd = mulberry32(F.seed + ch.seg * 7919 + (ch.side > 0 ? 1 : 2) * 104729 + ch.bi * 1299709);
-    const target = Math.round(band.density * segLen * (band.to - band.from));
-    const mats = new Float32Array(target * 16), tints = new Float32Array(target * 3);
-    let n = 0;
-    for (let t = 0; t < target; t++) {
-      const i = (Math.floor(ch.seg * perSeg + rnd() * perSeg)) % N;
-      const lat = ch.side * (wl + band.from + rnd() * (band.to - band.from));
-      const x = trackRef.x[i] - trackRef.tz[i] * lat, z = trackRef.z[i] + trackRef.tx[i] * lat;
-      // always consume the same RNG draws so a rebuilt chunk is identical
-      const s = band.scale[0] + rnd() * (band.scale[1] - band.scale[0]), yaw = rnd() * 6.283, sq = 0.85 + rnd() * 0.35, l = 0.78 + rnd() * 0.34, r1 = rnd(), r2 = rnd();
-      if (tooClose(x, z)) continue;
-      dummy.position.set(x, 0, z); dummy.rotation.set(0, yaw, 0); dummy.scale.set(s * sq, s * (0.9 + 0.25 * r1), s * sq); dummy.updateMatrix();
-      dummy.matrix.toArray(mats, n * 16);
-      tints[n * 3] = l * (0.9 + 0.2 * r1); tints[n * 3 + 1] = l; tints[n * 3 + 2] = l * (0.88 + 0.24 * r2); // subtle per-tree colour variation
-      n++;
-    }
-    if (n === 0) return null;
-    const mesh = new THREE.InstancedMesh(treeGeo, treeMat, n);
-    mesh.instanceMatrix.array.set(mats.subarray(0, n * 16));
-    mesh.instanceColor = new THREE.InstancedBufferAttribute(tints.slice(0, n * 3), 3);
-    mesh.matrixAutoUpdate = false;       // static: matrices live in the instance buffer
-    mesh.receiveShadow = true;
-    mesh.userData.dynamic = true;        // keeps the bloom pass from caching this (it comes and goes)
-    mesh.computeBoundingSphere();        // enables per-chunk frustum culling
-    return mesh;
-  }
-
+function createChunkField(name, chunks, S) {
+  const group = new THREE.Group(); group.name = name;
   let built = 0;
   return {
     group,
     /** Build chunks that came into range, free the ones that left. Call every few frames. */
-    update(px, pz, maxBuilds = F.buildsPerFrame) {
+    update(px, pz, maxBuilds = S.buildsPerFrame) {
       const want = [];
       for (const ch of chunks) {
         const d = Math.hypot(ch.cx - px, ch.cz - pz) - ch.radius;
         if (ch.mesh) {
-          if (d > F.disposeRadius) { group.remove(ch.mesh); ch.mesh.dispose(); ch.mesh.instanceColor = null; ch.mesh = null; built--; }
-          else ch.mesh.castShadow = d < F.shadowRadius;
-        } else if (!ch.empty && d < F.drawRadius) want.push([d, ch]);
+          if (d > S.disposeRadius) { group.remove(ch.mesh); ch.mesh.dispose(); ch.mesh.instanceColor = null; ch.mesh = null; built--; }
+          else ch.mesh.castShadow = d < S.shadowRadius;
+        } else if (!ch.empty && d < S.drawRadius) want.push([d, ch]);
       }
       want.sort((a, b) => a[0] - b[0]);
       for (let k = 0; k < want.length && k < maxBuilds; k++) {
-        const ch = want[k][1], mesh = build(ch);
+        const ch = want[k][1], mesh = ch.build();
         if (!mesh) { ch.empty = true; continue; }
-        mesh.castShadow = want[k][0] < F.shadowRadius;
+        mesh.castShadow = want[k][0] < S.shadowRadius;
+        mesh.userData.dynamic = true;   // comes and goes: the bloom pass must not cache it
         ch.mesh = mesh; group.add(mesh); built++;
       }
     },
     stats: () => ({ built, total: chunks.length }),
   };
 }
-const forest = createForest(track);
-scene.add(forest.group);
+
+/** Static InstancedMesh from flat arrays: matrices live in the instance buffer, culled per chunk. */
+function makeInstancedChunk(geo, mat, mats, tints, n) {
+  if (n === 0) return null;
+  const mesh = new THREE.InstancedMesh(geo, mat, n);
+  mesh.instanceMatrix.array.set(mats.subarray(0, n * 16));
+  mesh.instanceColor = new THREE.InstancedBufferAttribute(tints.slice(0, n * 3), 3);
+  mesh.matrixAutoUpdate = false;
+  mesh.receiveShadow = true;
+  mesh.computeBoundingSphere();
+  return mesh;
+}
+
+/** Bake a colour into a geometry; `shade(y)` multiplies it (cheap baked ambient occlusion). */
+function bakeColor(geo, hex, shade = () => 1) {
+  const c = new THREE.Color(hex), pos = geo.attributes.position, col = new Float32Array(pos.count * 3);
+  for (let i = 0; i < pos.count; i++) { const k = shade(pos.getY(i)); col[i * 3] = c.r * k; col[i * 3 + 1] = c.g * k; col[i * 3 + 2] = c.b * k; }
+  geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  return geo;
+}
+
+/**
+ * Scatter field: random instances in lateral bands beside the road (forest, bushes).
+ * spec: { geometry, material, baseOffset, bands[{from,to,density,scale}], seed, chunkLength, clearance?, shape(s,sq,r1) }
+ */
+function createScatterField(name, trackRef, spec, S) {
+  const N = trackRef.N, group0 = createChunkField(name, [], S);
+  const segCount = Math.max(1, Math.round(trackRef.length / spec.chunkLength));
+  const segLen = trackRef.length / segCount, perSeg = N / segCount;
+
+  // optional spatial hash: "is this spot too close to the road?" (needed where bands could overlap other track parts)
+  let tooClose = () => false;
+  if (spec.clearance) {
+    const cell = spec.clearance, hash = new Map(), key = (cx, cz) => cx * 100003 + cz, c2 = (spec.clearance - 1.5) ** 2;
+    for (let i = 0; i < N; i++) {
+      const k = key(Math.floor(trackRef.x[i] / cell), Math.floor(trackRef.z[i] / cell));
+      (hash.get(k) ?? hash.set(k, []).get(k)).push(i);
+    }
+    tooClose = (x, z) => {
+      const cx = Math.floor(x / cell), cz = Math.floor(z / cell);
+      for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) {
+        const list = hash.get(key(cx + dx, cz + dz)); if (!list) continue;
+        for (const i of list) { const ex = x - trackRef.x[i], ez = z - trackRef.z[i]; if (ex * ex + ez * ez < c2) return true; }
+      }
+      return false;
+    };
+  }
+
+  const dummy = new THREE.Object3D(), chunks = [];
+  for (let seg = 0; seg < segCount; seg++) for (const side of [-1, 1]) spec.bands.forEach((band, bi) => {
+    const mid = Math.floor((seg + 0.5) * perSeg) % N, lat = side * (spec.baseOffset + (band.from + band.to) / 2);
+    chunks.push({
+      mesh: null,
+      cx: trackRef.x[mid] - trackRef.tz[mid] * lat, cz: trackRef.z[mid] + trackRef.tx[mid] * lat,
+      radius: Math.hypot(segLen / 2, (band.to - band.from) / 2) + 6,
+      build() {
+        const rnd = mulberry32(spec.seed + seg * 7919 + (side > 0 ? 1 : 2) * 104729 + bi * 1299709);
+        const target = Math.round(band.density * segLen * (band.to - band.from));
+        const mats = new Float32Array(target * 16), tints = new Float32Array(target * 3);
+        let n = 0;
+        for (let t = 0; t < target; t++) {
+          const i = Math.floor(seg * perSeg + rnd() * perSeg) % N;
+          const lat2 = side * (spec.baseOffset + band.from + rnd() * (band.to - band.from));
+          const x = trackRef.x[i] - trackRef.tz[i] * lat2, z = trackRef.z[i] + trackRef.tx[i] * lat2;
+          // always consume the same RNG draws so a rebuilt chunk is identical
+          const s = band.scale[0] + rnd() * (band.scale[1] - band.scale[0]), yaw = rnd() * 6.283, sq = rnd(), l = 0.78 + rnd() * 0.34, r1 = rnd(), r2 = rnd();
+          if (tooClose(x, z)) continue;
+          const sh = spec.shape(s, sq, r1);
+          dummy.position.set(x, sh.y, z); dummy.rotation.set(0, yaw, 0); dummy.scale.set(sh.sx, sh.sy, sh.sz); dummy.updateMatrix();
+          dummy.matrix.toArray(mats, n * 16);
+          tints[n * 3] = l * (0.9 + 0.2 * r1); tints[n * 3 + 1] = l; tints[n * 3 + 2] = l * (0.88 + 0.24 * r2); // subtle per-instance colour variation
+          n++;
+        }
+        return makeInstancedChunk(spec.geometry, spec.material, mats, tints, n);
+      },
+    });
+  });
+  return createChunkField(name, chunks, S);
+}
+
+const dynamicRoot = new THREE.Group(); dynamicRoot.name = 'dynamic'; // everything streamed in/out; hidden during the bloom pass
+scene.add(dynamicRoot);
+
+/* ================================ FOREST ================================= */
+/**
+ * Dense, collision-free forest, built to be as light as possible: ONE shared 21-triangle tree
+ * (trunk + 3 cones merged, vertex-coloured, no UVs/textures), ONE material, chunked + streamed.
+ * Trees never collide: the fence keeps the car out and trees start beyond it.
+ */
+function createForest(trackRef) {
+  const F = CONFIG.forest, wl = trackRef.cfg.wallOffset;
+  if (!F.enabled) return createChunkField('forest', [], F);
+  const parts = [];
+  const part = (geo, hex, centerY) => { geo.translate(0, centerY, 0); geo.deleteAttribute('uv'); parts.push(bakeColor(geo, hex)); };
+  part(new THREE.CylinderGeometry(0.3, 0.42, 2.2, 3, 1, true), 0x5a3d24, 1.1);  // trunk
+  part(new THREE.ConeGeometry(2.5, 4.2, 5, 1, true), 0x1f5a2c, 3.5);            // lower skirt (darkest)
+  part(new THREE.ConeGeometry(1.9, 3.6, 5, 1, true), 0x2a6f35, 5.4);            // middle
+  part(new THREE.ConeGeometry(1.25, 3.0, 5, 1, true), 0x37873f, 7.1);           // top (lightest)
+  const geometry = mergeGeometries(parts); parts.forEach((p) => p.dispose());
+  return createScatterField('forest', trackRef, {
+    geometry, material: lambert(0xffffff, { vertexColors: true }),
+    baseOffset: wl, bands: F.bands, seed: F.seed, chunkLength: F.chunkLength,
+    clearance: wl + F.bands[0].from,
+    shape: (s, sq, r1) => ({ sx: s * (0.85 + sq * 0.35), sy: s * (0.9 + 0.25 * r1), sz: s * (0.85 + sq * 0.35), y: 0 }),
+  }, F);
+}
+
+/* ================================ BUSHES ================================= */
+/**
+ * Low hedge-like bushes covering the strip between the road edge and the fence. No collision.
+ * Same treatment as every other asset: procedural flat-shaded low-poly (2 merged icosahedra, 40 triangles),
+ * foliage normal map, baked ground-AO in the vertex colours, soft shadows (casts within shadowRadius,
+ * receives always), tinted per instance, chunked + streamed, ignored by the bloom pass.
+ */
+function createBushes(trackRef) {
+  const B = CONFIG.bushes, hw = trackRef.cfg.halfWidth, wl = trackRef.cfg.wallOffset;
+  if (!B.enabled) return createChunkField('bushes', [], B);
+  const ao = (y) => 0.5 + 0.5 * smoothstep(-0.5, 0.7, y); // darker toward the ground
+  const lumpA = bakeColor(new THREE.IcosahedronGeometry(1, 0), 0x3a8a3c, ao);
+  const lumpB = new THREE.IcosahedronGeometry(0.72, 0); lumpB.rotateY(0.6); lumpB.translate(0.75, -0.12, 0.35);
+  bakeColor(lumpB, 0x4fa04a, (y) => 0.5 + 0.5 * smoothstep(-0.6, 0.6, y));
+  const geometry = mergeGeometries([lumpA, lumpB]); lumpA.dispose(); lumpB.dispose();
+  return createScatterField('bushes', trackRef, {
+    geometry, material: surfaceMaterial('foliage', { vertexColors: true }),
+    baseOffset: hw, bands: [{ from: 0.6, to: wl - hw - 0.8, density: B.density, scale: B.scale }],
+    seed: B.seed, chunkLength: B.chunkLength,
+    shape: (s, sq, r1) => ({ sx: s * (0.95 + 0.35 * sq), sy: s * (0.6 + 0.3 * r1), sz: s * (0.9 + 0.3 * (1 - sq)), y: 0.25 * s }),
+  }, B);
+}
+
+/* ================================= FENCE ================================= */
+/**
+ * Wooden post-and-rail fence along both sides of the track at the collision boundary (wallOffset).
+ * One shared section geometry (post + 2 rails = 36 triangles, vertex colours with baked foot-AO, wood
+ * normal map). One instance per section: stretched to the chord between two track samples, so it follows
+ * the curves. Chunked/streamed like the rest. The fence is the ONLY thing with collision, and that collision
+ * is analytic (nearest centreline sample + lateral distance) - no per-object physics cost.
+ */
+function createFence(trackRef) {
+  const Fc = CONFIG.fence, wl = trackRef.cfg.wallOffset, N = trackRef.N;
+  if (!Fc.enabled) return createChunkField('fence', [], Fc);
+  const step = Fc.sectionSamples, L0 = (trackRef.length / N) * step;
+  const sections = Math.floor(N / step);
+  const foot = (y) => 0.55 + 0.45 * smoothstep(0, 0.5, y); // baked AO: darker where the wood meets the ground
+  const post = bakeColor(new THREE.BoxGeometry(0.2, 1.15, 0.2).translate(0, 0.575, 0), 0x6a4a2c, foot);
+  const railTop = bakeColor(new THREE.BoxGeometry(0.1, 0.16, L0).translate(0, 0.92, L0 / 2), 0x8c643a, foot);
+  const railLow = bakeColor(new THREE.BoxGeometry(0.1, 0.16, L0).translate(0, 0.5, L0 / 2), 0x80592f, foot);
+  const geometry = mergeGeometries([post, railTop, railLow]); [post, railTop, railLow].forEach((g) => g.dispose());
+  const material = surfaceMaterial('wood', { vertexColors: true });
+
+  const chunkSections = Math.max(1, Math.round(sections / Math.max(1, Math.round(trackRef.length / Fc.chunkLength))));
+  const dummy = new THREE.Object3D(), chunks = [];
+  for (let k0 = 0; k0 < sections; k0 += chunkSections) for (const side of [-1, 1]) {
+    const k1 = Math.min(sections, k0 + chunkSections), mid = Math.floor(((k0 + k1) / 2) * step) % N, lat = side * wl;
+    chunks.push({
+      mesh: null,
+      cx: trackRef.x[mid] - trackRef.tz[mid] * lat, cz: trackRef.z[mid] + trackRef.tx[mid] * lat,
+      radius: ((k1 - k0) * L0) / 2 + 4,
+      build() {
+        const n = k1 - k0, mats = new Float32Array(n * 16), tints = new Float32Array(n * 3), rnd = mulberry32(k0 * 31 + (side > 0 ? 7 : 13));
+        for (let k = k0; k < k1; k++) {
+          const i0 = k * step, i1 = ((k + 1) * step) % N, o = k - k0;
+          const x0 = trackRef.x[i0] - trackRef.tz[i0] * lat, z0 = trackRef.z[i0] + trackRef.tx[i0] * lat;
+          const x1 = trackRef.x[i1] - trackRef.tz[i1] * lat, z1 = trackRef.z[i1] + trackRef.tx[i1] * lat;
+          const len = Math.hypot(x1 - x0, z1 - z0);
+          dummy.position.set(x0, 0, z0); dummy.rotation.set(0, Math.atan2(x1 - x0, z1 - z0), 0); dummy.scale.set(1, 1, len / L0); dummy.updateMatrix();
+          dummy.matrix.toArray(mats, o * 16);
+          const w = 0.85 + rnd() * 0.3; // weathering variation per section
+          tints[o * 3] = w; tints[o * 3 + 1] = w * (0.96 + rnd() * 0.08); tints[o * 3 + 2] = w * (0.92 + rnd() * 0.1);
+        }
+        return makeInstancedChunk(geometry, material, mats, tints, n);
+      },
+    });
+  }
+  return createChunkField('fence', chunks, Fc);
+}
+
+const forest = createForest(track), bushes = createBushes(track), fence = createFence(track);
+const fields = [forest, bushes, fence];
+for (const f of fields) dynamicRoot.add(f.group);
 scene.add(track.build());
 
 /* ========================== VOLUMETRIC LIGHT ============================= */
@@ -873,7 +971,7 @@ scene.add(volumetric.group);
 const carModel = buildCarModel();
 scene.add(carModel.root);
 
-// Soft contact shadow under the car (sits above the kerbs, follows the car every frame)
+// Soft contact shadow under the car (sits above the road, follows the car every frame)
 const carBlob = new THREE.Mesh(new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2), makeBlobMaterial(CONFIG.shadow.carBlobOpacity));
 carBlob.scale.set(3.4, 1, 5.8);
 carBlob.renderOrder = 2;
@@ -942,12 +1040,12 @@ const post = (() => {
         const bg = scene.background, fog = scene.fog, glow = volumetric.glow;
         for (const [o] of toDarken) o.material = darkMat;       // bloom pass: only emissives keep colour
         scene.background = black; scene.fog = null; if (glow) glow.visible = false;
-        forest.group.visible = false; // trees never emit light: skipping them saves a lot of bloom-pass work
+        dynamicRoot.visible = false; // trees / bushes / fence never emit light: skipping them saves a lot of bloom-pass work
         renderer.shadowMap.autoUpdate = false; renderer.shadowMap.needsUpdate = true; // refresh shadow map once per frame
         bloomComposer.render();
         for (const [o, m] of toDarken) o.material = m;          // restore for the real render
         scene.background = bg; scene.fog = fog; if (glow) glow.visible = true;
-        forest.group.visible = true;
+        dynamicRoot.visible = true;
       }
       finalComposer.render();
     },
@@ -997,7 +1095,7 @@ function placeCar(i, lateral = 0) {
   lap.lastP = i / t.N;
 }
 placeCar(track.N - 8); // grid slot just behind the start line
-forest.update(car.x, car.z, Infinity); // initial forest: build everything in range at once
+for (const f of fields) f.update(car.x, car.z, Infinity); // initial world: build everything in range at once
 
 /* ================================ INPUT ================================== */
 const keys = new Set();
@@ -1055,7 +1153,7 @@ function stepCar(dt, input) {
   const dragK = (C.acceleration - C.rollingResistance) / (C.maxSpeed * C.maxSpeed);
   const resist = (C.rollingResistance + dragK * vF * vF) * dt;
   vF = Math.abs(vF) <= resist ? 0 : vF - Math.sign(vF) * resist;
-  if (!car.onRoad) vF -= vF * Math.min(1, S.offRoadDrag * dt); // gravel / grass
+  if (!car.onRoad) vF -= vF * Math.min(1, S.offRoadDrag * dt); // grass / bushes
   vF = clamp(vF, -C.reverseMaxSpeed, C.maxSpeed);
 
   // --- 3. Steering -> yaw rate (reduced at very low and very high speed) ---
@@ -1226,7 +1324,7 @@ function frame(now) {
   hudTimer += dt;
   if (hudTimer >= 1 / CONFIG.performance.hudHz) { hudTimer = 0; updateHud(); } // DOM writes are costly: throttle
   forestTimer += dt;
-  if (forestTimer > 0.15) { forestTimer = 0; forest.update(car.x, car.z); }
+  if (forestTimer > 0.15) { forestTimer = 0; for (const f of fields) f.update(car.x, car.z); }
   volumetric.update(now / 1000);
   post.render();
   updateAdaptiveResolution(rawMs, now);
