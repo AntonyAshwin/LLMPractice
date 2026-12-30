@@ -160,6 +160,24 @@ const CONFIG = {
     kerbWidth: 1.0,
     objectOpacity: 0.55,  // extra AO ring under trees / cones / lamp posts / gantry pillars
   },
+  // Light haze: colour is shared with the sky so distant mountains melt into the horizon.
+  fog: { color: 0xbcd8ee, near: 70, far: 1000 },
+  // Sun direction. Lower elevation = longer shadows and more visible light shafts.
+  sun: { azimuth: 55, elevation: 34 }, // degrees; azimuth 0 = +Z, 90 = +X
+  // Volumetric light: soft additive god-ray shafts along the sun direction + sun glow.
+  volumetric: {
+    enabled: true,
+    count: 70,            // number of shafts scattered around the track
+    color: 0xfff0c8,      // shaft tint (warm)
+    intensity: 0.15,      // brightness of each shaft (additive)
+    length: [45, 90],     // min/max shaft length (m)
+    radius: [3, 9],       // min/max shaft base radius (m)
+    nearFade: 34,         // shafts dissolve inside this distance from the camera
+    farFade: [260, 750],  // shaft fade-out distance range (fog-like)
+    shimmer: 0.18,        // slow brightness drift (0 = static)
+    sunGlowSize: 700,     // size of the sun glow sprite
+    sunGlowOpacity: 0.9,
+  },
   world: {
     treeCount: 230,
     shadows: true,
@@ -189,7 +207,7 @@ const fmtTime = (t) => {
 };
 
 /* ============================ RENDERER / SCENE =========================== */
-const SKY = 0x9fd3ff;
+const SKY = CONFIG.fog.color;
 const renderer = new THREE.WebGLRenderer({ antialias: true });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 renderer.setSize(window.innerWidth, window.innerHeight);
@@ -198,8 +216,8 @@ renderer.shadowMap.type = { VSM: THREE.VSMShadowMap, PCF: THREE.PCFShadowMap, PC
 document.body.appendChild(renderer.domElement);
 
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(SKY);
-scene.fog = new THREE.Fog(SKY, 220, 1100);
+scene.background = new THREE.Color(SKY);          // same colour as the fog -> seamless horizon
+scene.fog = new THREE.Fog(SKY, CONFIG.fog.near, CONFIG.fog.far);
 
 const camera = new THREE.PerspectiveCamera(CONFIG.camera.fovBase, window.innerWidth / window.innerHeight, 0.5, 2500);
 
@@ -224,7 +242,13 @@ function makeBlobMaterial(opacity) {
   return new THREE.MeshBasicMaterial({ map: tex, transparent: true, opacity, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
 }
 scene.add(sun, sun.target);
-const SUN_OFFSET = new THREE.Vector3(70, 110, 45);
+// Sun direction (unit vector pointing TOWARD the sun) from azimuth/elevation in CONFIG.sun.
+// Shared by the shadow light, the volumetric shafts and the sun glow so they all agree.
+const SUN_DIR = (() => {
+  const az = THREE.MathUtils.degToRad(CONFIG.sun.azimuth), el = THREE.MathUtils.degToRad(CONFIG.sun.elevation);
+  return new THREE.Vector3(Math.cos(el) * Math.sin(az), Math.sin(el), Math.cos(el) * Math.cos(az));
+})();
+const SUN_OFFSET = SUN_DIR.clone().multiplyScalar(150);
 
 window.addEventListener('resize', () => {
   camera.aspect = window.innerWidth / window.innerHeight;
@@ -652,6 +676,91 @@ const track = new Track(CONFIG.track);
 scene.add(buildScenery(track));
 scene.add(track.build());
 
+/* ========================== VOLUMETRIC LIGHT ============================= */
+/**
+ * Stylised god rays: open, slightly tapered cylinders aligned with the sun direction,
+ * drawn additively. The fragment shader fades them
+ *   - at the silhouette (view-angle falloff -> soft, volume-like edges),
+ *   - along their length (no hard start/end),
+ *   - near the camera (no big flat polygons in your face) and with distance (like fog).
+ * Depth-tested, so trees / walls / car correctly occlude them. A glow sprite marks the sun.
+ */
+function buildVolumetricLight(trackRef) {
+  const V = CONFIG.volumetric, rand = mulberry32(CONFIG.world.seed + 99);
+  const group = new THREE.Group();
+  if (!V.enabled) return { group, update() {} };
+
+  const material = new THREE.ShaderMaterial({
+    uniforms: {
+      uColor: { value: new THREE.Color(V.color) }, uTime: { value: 0 }, uIntensity: { value: V.intensity },
+      uNear: { value: V.nearFade }, uFar: { value: new THREE.Vector2(...V.farFade) }, uShimmer: { value: V.shimmer },
+    },
+    vertexShader: /* glsl */`
+      varying vec3 vN; varying vec3 vWP; varying float vH;
+      void main() {
+        vec4 wp = modelMatrix * vec4(position, 1.0);
+        vWP = wp.xyz;
+        vN = normalize(mat3(modelMatrix) * normal);
+        vH = position.y;                       // 0 (ground end) .. 1 (sky end)
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }`,
+    fragmentShader: /* glsl */`
+      uniform vec3 uColor; uniform float uTime, uIntensity, uNear, uShimmer; uniform vec2 uFar;
+      varying vec3 vN; varying vec3 vWP; varying float vH;
+      void main() {
+        vec3 V = normalize(cameraPosition - vWP);
+        float core = pow(abs(dot(normalize(vN), V)), 1.7);               // bright centre, soft rim
+        float along = smoothstep(0.0, 0.3, vH) * (1.0 - smoothstep(0.5, 1.0, vH));
+        float d = distance(cameraPosition, vWP);
+        float nearF = smoothstep(uNear * 0.35, uNear, d);
+        float farF = 1.0 - smoothstep(uFar.x, uFar.y, d);
+        float drift = 1.0 - uShimmer + uShimmer * (0.5 + 0.5 * sin(uTime * 0.7 + vWP.x * 0.043 + vWP.z * 0.037));
+        float a = core * along * nearF * farF * drift * uIntensity;
+        gl_FragColor = vec4(uColor, a);                                   // additive blending
+        #include <colorspace_fragment>
+      }`,
+    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide, fog: false,
+  });
+
+  // y: 0..1 (ground -> sky), top slightly wider than the base
+  const geo = new THREE.CylinderGeometry(1.25, 1, 1, 10, 1, true); geo.translate(0, 0.5, 0);
+  const q = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), SUN_DIR);
+  const wl = trackRef.cfg.wallOffset;
+  for (let k = 0; k < V.count; k++) {
+    const i = (rand() * trackRef.N) | 0;
+    const side = rand() < 0.5 ? -1 : 1;
+    const lat = rand() < 0.3 ? (rand() * 2 - 1) * wl * 0.8 : side * (wl + 4 + rand() * 45); // some shafts cross the road
+    const p = trackRef.edge(i, lat, 0);
+    const r = V.radius[0] + rand() * (V.radius[1] - V.radius[0]);
+    const L = V.length[0] + rand() * (V.length[1] - V.length[0]);
+    const m = new THREE.Mesh(geo, material);
+    m.position.copy(p); m.quaternion.copy(q); m.scale.set(r, L, r);
+    m.renderOrder = 3; m.frustumCulled = false;
+    group.add(m);
+  }
+
+  // Sun glow sprite, placed far away in the sun direction (depth-tested -> mountains can hide it)
+  const cv = document.createElement('canvas'); cv.width = cv.height = 256;
+  const ctx = cv.getContext('2d'), grd = ctx.createRadialGradient(128, 128, 0, 128, 128, 128);
+  grd.addColorStop(0, 'rgba(255,250,225,1)'); grd.addColorStop(0.06, 'rgba(255,244,205,0.95)');
+  grd.addColorStop(0.2, 'rgba(255,225,170,0.35)'); grd.addColorStop(1, 'rgba(255,215,150,0)');
+  ctx.fillStyle = grd; ctx.fillRect(0, 0, 256, 256);
+  const tex = new THREE.CanvasTexture(cv); tex.colorSpace = THREE.SRGBColorSpace;
+  const glow = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, opacity: V.sunGlowOpacity, blending: THREE.AdditiveBlending, depthWrite: false, fog: false }));
+  glow.scale.setScalar(V.sunGlowSize); glow.renderOrder = 2; glow.frustumCulled = false;
+  group.add(glow);
+
+  return {
+    group,
+    update(timeSec) {
+      material.uniforms.uTime.value = timeSec;
+      glow.position.copy(camera.position).addScaledVector(SUN_DIR, 1800); // always "at infinity"
+    },
+  };
+}
+const volumetric = buildVolumetricLight(track);
+scene.add(volumetric.group);
+
 const carModel = buildCarModel();
 scene.add(carModel.root);
 
@@ -902,6 +1011,7 @@ function frame(now) {
   syncCarMesh();
   updateCamera(dt);
   updateHud();
+  volumetric.update(now / 1000);
   renderer.render(scene, camera);
 }
 requestAnimationFrame(frame);
